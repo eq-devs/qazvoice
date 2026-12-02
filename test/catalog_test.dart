@@ -7,13 +7,16 @@ import 'package:qazvoice/src/default_catalog.dart';
 
 void main() {
   test('built-in catalog parses and has the three models', () {
-    final c = Catalog.parse(defaultCatalogJson, pluginVersion: '0.0.4');
+    final c = Catalog.parse(defaultCatalogJson, pluginVersion: '0.0.5');
     expect(c.models.keys,
         containsAll(['tts-kk', 'stt-kk', 'punct-kk', 'stt-kk-giga']));
     final tts = c.models['tts-kk']!;
     expect(tts.kind, QazModelKind.tts);
-    expect(tts.files.map((f) => f.name), ['voice.onnx', 'voice.onnx.json']);
-    expect(tts.size, 127864258 + 5990);
+    // Version 2: the voice in two files, so its vocoder can run in chunks.
+    expect(tts.version, 2);
+    expect(tts.files.map((f) => f.name),
+        ['voice.encoder.onnx', 'voice.decoder.onnx', 'voice.onnx.json']);
+    expect(tts.size, 69465808 + 58419025 + 5990);
     // The voice is downloaded as zstd (smaller), the small JSON as is.
     expect(tts.files.first.zstSize, isNotNull);
     expect(tts.files.last.zstSize, isNull);
@@ -22,7 +25,13 @@ void main() {
     expect(tts.attribution, contains('ISSAI'));
     expect(c.models['stt-kk']!.files.length, 5);
     expect(c.models['stt-kk-giga']!.license, 'MIT');
-    // Older plugins never see the optional model.
+    // A plugin older than a model version's `minPlugin` does not see it (and
+    // keeps the version from its own built-in catalog).
+    expect(
+        Catalog.parse(defaultCatalogJson, pluginVersion: '0.0.4')
+            .models
+            .containsKey('tts-kk'),
+        isFalse);
     expect(
         Catalog.parse(defaultCatalogJson, pluginVersion: '0.0.3')
             .models
@@ -31,14 +40,14 @@ void main() {
   });
 
   test('mirror templates resolve and encode', () {
-    final spec = Catalog.parse(defaultCatalogJson, pluginVersion: '0.0.1')
+    final spec = Catalog.parse(defaultCatalogJson, pluginVersion: '0.0.5')
         .models['tts-kk']!;
     final m = QazMirror(spec.mirrors.first);
-    expect(m.resolve(spec, 'voice.onnx').toString(),
-        'https://github.com/eq-devs/qazvoice-models/releases/download/tts-kk-v1/voice.onnx');
+    expect(m.resolve(spec, 'voice.decoder.onnx').toString(),
+        'https://github.com/eq-devs/qazvoice-models/releases/download/tts-kk-v2/voice.decoder.onnx');
     final own = const QazMirror('https://x.example/m/{id}/{version}/{file}');
     expect(own.resolve(spec, 'a b').toString(),
-        'https://x.example/m/tts-kk/1/a%20b');
+        'https://x.example/m/tts-kk/2/a%20b');
     expect(const QazMirror('ftp://x/{file}').isValid, isFalse);
     expect(const QazMirror('not a url').isValid, isFalse);
   });

@@ -238,7 +238,11 @@ pub struct QvTts {
     voice: Mutex<tts::Voice>,
     sample_rate: u32,
     speakers: Vec<String>,
+    streaming: bool,
 }
+
+/// One piece being synthesized chunk by chunk (see [`qv_tts_stream_begin`]).
+pub struct QvTtsStream(tts::PieceStream);
 
 /// Loads a Piper voice (`voice.onnx` + `voice.onnx.json`, or a directory with one pair).
 /// Returns null and sets `*err_out` on failure.
@@ -259,7 +263,7 @@ pub unsafe extern "C" fn qv_tts_new(path: *const c_char, threads: u32, err_out: 
         tts::Voice::load(Path::new(&path), threads)
     }));
     match r {
-        Ok(Ok(v)) => Box::into_raw(Box::new(QvTts { sample_rate: v.sample_rate(), speakers: v.speakers().to_vec(), voice: Mutex::new(v) })),
+        Ok(Ok(v)) => Box::into_raw(Box::new(QvTts { sample_rate: v.sample_rate(), speakers: v.speakers().to_vec(), streaming: v.can_stream(), voice: Mutex::new(v) })),
         Ok(Err(e)) => {
             write_err(err_out, err_json(backend_kind(&e), &e));
             std::ptr::null_mut()
@@ -271,7 +275,8 @@ pub unsafe extern "C" fn qv_tts_new(path: *const c_char, threads: u32, err_out: 
     }
 }
 
-/// `{"sample_rate", "speakers": [...]}`.
+/// `{"sample_rate", "speakers": [...], "streaming"}`; `streaming` says whether
+/// [`qv_tts_stream_begin`] gives audio before a piece is finished (two-file voices).
 ///
 /// # Safety
 /// `h` must come from [`qv_tts_new`].
@@ -281,7 +286,7 @@ pub unsafe extern "C" fn qv_tts_info(h: *const QvTts) -> *mut c_char {
         return out_json(err_json("argument", "null handle"));
     }
     let t = &*h;
-    out_json(json!({"sample_rate": t.sample_rate, "speakers": t.speakers}))
+    out_json(json!({"sample_rate": t.sample_rate, "speakers": t.speakers, "streaming": t.streaming}))
 }
 
 /// Plans the synthesis of written text: JSON array of
@@ -352,12 +357,7 @@ pub unsafe extern "C" fn qv_tts_synthesize(
             if audio.is_empty() {
                 return std::ptr::null_mut();
             }
-            let pcm: Vec<i16> = audio.iter().map(|&x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
-            let mut b = pcm.into_boxed_slice();
-            *out_len = b.len();
-            let p = b.as_mut_ptr();
-            std::mem::forget(b);
-            p
+            pcm_out(&audio, out_len)
         }
         Ok(Err(e)) => {
             write_err(err_out, err_json(backend_kind(&e), &e));
@@ -367,6 +367,129 @@ pub unsafe extern "C" fn qv_tts_synthesize(
             write_err(err_out, err_json("panic", panic_msg(e)));
             std::ptr::null_mut()
         }
+    }
+}
+
+fn pcm_out(audio: &[f32], out_len: *mut usize) -> *mut i16 {
+    let pcm: Vec<i16> = audio.iter().map(|&x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+    let mut b = pcm.into_boxed_slice();
+    unsafe { *out_len = b.len() };
+    let p = b.as_mut_ptr();
+    std::mem::forget(b);
+    p
+}
+
+/// Starts synthesizing one planned piece as a stream of chunks, so playback can
+/// begin before the whole piece is ready. The chunks are sized for this device's
+/// speed: played back as they arrive, they never run out of audio. `next_ratio`
+/// is the length of the piece that will be synthesized right after this one,
+/// relative to this one (0 = none); it keeps the pause before that piece short.
+/// A one-file voice does all its work here and yields a single chunk.
+///
+/// Returns a stream for [`qv_tts_stream_next`] (free with [`qv_tts_stream_free`]);
+/// null when there is nothing to say; null with `*err_out` set on failure.
+///
+/// # Safety
+/// `h` from [`qv_tts_new`]; `piece` a valid string; `err_out` null or valid.
+#[no_mangle]
+pub unsafe extern "C" fn qv_tts_stream_begin(
+    h: *const QvTts,
+    piece: *const c_char,
+    speaker: u32,
+    speed: f32,
+    next_ratio: f32,
+    err_out: *mut *mut c_char,
+) -> *mut QvTtsStream {
+    if h.is_null() {
+        write_err(err_out, err_json("argument", "null pointer"));
+        return std::ptr::null_mut();
+    }
+    let piece = match arg(piece) {
+        Ok(p) => p.to_string(),
+        Err(e) => {
+            write_err(err_out, err_json("argument", e));
+            return std::ptr::null_mut();
+        }
+    };
+    let t = &*h;
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let ph = tts::text::phonemize(&piece);
+        if ph.is_empty() {
+            return Ok(None);
+        }
+        let opts = tts::SynthOptions { speaker: Some(speaker as usize), speed, ..Default::default() };
+        lock(&t.voice).stream(&ph, &opts, if next_ratio.is_finite() { next_ratio } else { 0.0 }).map(Some)
+    }));
+    match r {
+        Ok(Ok(Some(s))) => Box::into_raw(Box::new(QvTtsStream(s))),
+        Ok(Ok(None)) => std::ptr::null_mut(),
+        Ok(Err(e)) => {
+            write_err(err_out, err_json(backend_kind(&e), &e));
+            std::ptr::null_mut()
+        }
+        Err(e) => {
+            write_err(err_out, err_json("panic", panic_msg(e)));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The next chunk of a stream: 16-bit mono PCM (free with [`qv_pcm_free`]), its
+/// length in `*out_len`, and in `*out_last` whether it is the final chunk.
+/// Null with `*out_len == 0` when the stream is finished; null with `*err_out`
+/// set on failure.
+///
+/// # Safety
+/// `h` from [`qv_tts_new`], `s` from [`qv_tts_stream_begin`] on the same `h`;
+/// `out_len` valid; `out_last` and `err_out` null or valid.
+#[no_mangle]
+pub unsafe extern "C" fn qv_tts_stream_next(
+    h: *const QvTts,
+    s: *mut QvTtsStream,
+    out_len: *mut usize,
+    out_last: *mut i32,
+    err_out: *mut *mut c_char,
+) -> *mut i16 {
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if !out_last.is_null() {
+        *out_last = 1;
+    }
+    if h.is_null() || s.is_null() || out_len.is_null() {
+        write_err(err_out, err_json("argument", "null pointer"));
+        return std::ptr::null_mut();
+    }
+    let (t, stream) = (&*h, &mut (*s).0);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let audio = lock(&t.voice).stream_next(stream)?;
+        Ok::<_, qazstt_core::BackendError>((audio, stream.is_done()))
+    }));
+    match r {
+        Ok(Ok((Some(audio), done))) if !audio.is_empty() => {
+            if !out_last.is_null() {
+                *out_last = done as i32;
+            }
+            pcm_out(&audio, out_len)
+        }
+        Ok(Ok(_)) => std::ptr::null_mut(),
+        Ok(Err(e)) => {
+            write_err(err_out, err_json(backend_kind(&e), &e));
+            std::ptr::null_mut()
+        }
+        Err(e) => {
+            write_err(err_out, err_json("panic", panic_msg(e)));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `s` must come from [`qv_tts_stream_begin`] and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn qv_tts_stream_free(s: *mut QvTtsStream) {
+    if !s.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(s))));
     }
 }
 

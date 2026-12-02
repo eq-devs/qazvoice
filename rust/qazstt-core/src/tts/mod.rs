@@ -17,7 +17,7 @@ pub mod text;
 #[cfg(feature = "ort-backend")]
 mod voice;
 #[cfg(feature = "ort-backend")]
-pub use voice::Voice;
+pub use voice::{plan_chunks, PieceStream, Voice, CONTEXT, HOP};
 
 /// Per-request synthesis settings.
 #[derive(Debug, Clone)]

@@ -87,6 +87,23 @@ void main() {
       expect(text.substring(chunks[1].start, chunks[1].end),
           'Біз саябаққа барамыз.');
       final wav = await tts.saveAudio('${dir.path}/a.wav', text);
+      // A two-file voice (tts-kk v2) gives the first piece in parts; the
+      // parts together are as long as the piece synthesized whole, give or
+      // take the voice's random timing.
+      if (File('$models/tts-kk/voice.encoder.onnx').existsSync()) {
+        final parts =
+            await tts.synthesize(text, speaker: 4, lowLatency: true).toList();
+        // ignore: avoid_print
+        print('low latency: ${[for (final c in parts) c.pcm.length ~/ 256]}');
+        expect(parts.length, greaterThan(2));
+        expect(parts.last.text, 'Біз саябаққа барамыз.');
+        final first = parts.where((c) => c.text == chunks[0].text);
+        expect(first.map((c) => c.pauseSamples).toList()..removeLast(),
+            everyElement(0));
+        expect(first.last.pauseSamples, 22050 ~/ 4);
+        final n = first.fold<int>(0, (a, c) => a + c.pcm.length);
+        expect(n, closeTo(chunks[0].pcm.length, chunks[0].pcm.length * 0.3));
+      }
       await tts.close();
 
       final stt = await QazStt.open(punctuation: true, numbersToDigits: true);

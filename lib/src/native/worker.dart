@@ -244,8 +244,62 @@ class _TtsHandler extends _Handler {
           final pcm = lib.takePcm(p, n.value);
           return TransferableTypedData.fromList([pcm]);
         });
+      case 'synthStream':
+        if (_h == nullptr) throw const QazEngineError('voice not loaded');
+        return _stream(a, ctx);
     }
     throw QazEngineError('unknown op $op', kind: 'argument');
+  }
+
+  /// One piece, chunk by chunk: every chunk goes out as a progress message
+  /// `[pcm, isLast]` as soon as it exists.
+  Future<Object?> _stream(Map a, _Ctx ctx) async {
+    final piece = a['piece'] as String;
+    final st = using((arena) {
+      final err = arena<Pointer<Utf8>>()..value = nullptr;
+      final s = lib.ttsStreamBegin(
+          _h,
+          piece.toNativeUtf8(allocator: arena),
+          a['speaker'] as int,
+          (a['speed'] as num).toDouble(),
+          (a['nextRatio'] as num).toDouble(),
+          err);
+      if (s == nullptr && err.value != nullptr) {
+        lib.takeJson(err.value);
+        throw const QazEngineError('synthesis failed', kind: 'inference');
+      }
+      return s;
+    });
+    if (st == nullptr) return null; // nothing to say
+    try {
+      while (true) {
+        // Let a cancel message in between chunks.
+        await Future<void>.delayed(Duration.zero);
+        ctx.checkCancelled();
+        final last = using((arena) {
+          final n = arena<Size>()..value = 0;
+          final isLast = arena<Int32>()..value = 1;
+          final err = arena<Pointer<Utf8>>()..value = nullptr;
+          final p = lib.ttsStreamNext(_h, st, n, isLast, err);
+          if (p == nullptr) {
+            if (err.value != nullptr) {
+              lib.takeJson(err.value);
+              throw const QazEngineError('synthesis failed', kind: 'inference');
+            }
+            return true;
+          }
+          final pcm = lib.takePcm(p, n.value);
+          ctx.progress([
+            TransferableTypedData.fromList([pcm]),
+            isLast.value != 0
+          ]);
+          return isLast.value != 0;
+        });
+        if (last) return null;
+      }
+    } finally {
+      lib.ttsStreamFree(st);
+    }
   }
 
   @override

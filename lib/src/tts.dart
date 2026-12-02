@@ -34,6 +34,8 @@ class TtsChunk {
   });
 
   /// 16-bit mono PCM at [sampleRate], including the pause after the piece.
+  /// With `lowLatency`, the first piece may come as several chunks in a row
+  /// (same [text], [start] and [end]); the pause is in the last of them.
   final Int16List pcm;
 
   /// 0-based position in the stream.
@@ -90,16 +92,25 @@ class QazTts extends ModelEngine {
   int _cacheBytes = 0;
   int _cacheLimit = 8 << 20;
 
+  static String _cacheKey(String piece, int speaker, double speed) =>
+      '$speaker|${speed.toStringAsFixed(3)}|$piece';
+
   Future<Int16List> _synthCached(
       String piece, int speaker, double speed) async {
     if (_cacheLimit <= 0) return _backend.synth(piece, speaker, speed);
-    final key = '$speaker|${speed.toStringAsFixed(3)}|$piece';
+    final key = _cacheKey(piece, speaker, speed);
     final hit = _cache.remove(key);
     if (hit != null) {
       _cache[key] = hit; // most recently used
       return hit;
     }
     final pcm = await _backend.synth(piece, speaker, speed);
+    _cachePut(key, pcm);
+    return pcm;
+  }
+
+  void _cachePut(String key, Int16List pcm) {
+    if (_cacheLimit <= 0 || _cache.containsKey(key)) return;
     if (pcm.lengthInBytes <= _cacheLimit ~/ 4) {
       _cache[key] = pcm;
       _cacheBytes += pcm.lengthInBytes;
@@ -108,7 +119,6 @@ class QazTts extends ModelEngine {
         _cacheBytes -= _cache.remove(k)!.lengthInBytes;
       }
     }
-    return pcm;
   }
 
   final ValueNotifier<TtsChunk?> _current = ValueNotifier(null);
@@ -213,10 +223,17 @@ class QazTts extends ModelEngine {
   ///
   /// [speaker] indexes [speakers]; [speed] 1.0 is natural (0.5–2.0);
   /// [sentencePause] is the silence after each sentence.
+  ///
+  /// With [lowLatency] the first piece is delivered in several chunks while it
+  /// is still being synthesized, so playback can start sooner ([speak] does
+  /// this). The chunks are sized for the device's speed: played one after
+  /// another as they arrive, they leave no gap. It needs `tts-kk` version 2;
+  /// with version 1 every piece comes whole, as without the flag.
   Stream<TtsChunk> synthesize(String text,
       {int speaker = 0,
       double speed = 1.0,
-      Duration sentencePause = const Duration(milliseconds: 250)}) {
+      Duration sentencePause = const Duration(milliseconds: 250),
+      bool lowLatency = false}) {
     checkOpen();
     _checkArgs(speaker, speed);
     late StreamController<TtsChunk> c;
@@ -226,20 +243,11 @@ class QazTts extends ModelEngine {
         await use(() async {
           final plan = await _backend.plan(text);
           final pause = sentencePause.inMicroseconds * sampleRate ~/ 1000000;
-          Future<Int16List>? next =
-              plan.isEmpty ? null : _synthCached(plan[0].piece, speaker, speed);
           var index = 0;
-          for (var i = 0; i < plan.length; i++) {
-            final pcm = await next!;
-            if (cancelled) return;
-            next = i + 1 < plan.length
-                ? _synthCached(plan[i + 1].piece, speaker, speed)
-                : null;
-            next?.ignore();
-            if (pcm.isEmpty) continue;
-            final p = plan[i];
-            final tail = p.pause ? pause : 0;
-            final out = Int16List(pcm.length + tail)..setAll(0, pcm);
+          void emit(PlanItem p, Int16List pcm, int tail) {
+            final out = tail == 0
+                ? pcm
+                : (Int16List(pcm.length + tail)..setAll(0, pcm));
             c.add(TtsChunk(
                 pcm: out,
                 index: index++,
@@ -248,10 +256,73 @@ class QazTts extends ModelEngine {
                 end: p.end,
                 sampleRate: sampleRate,
                 pauseSamples: tail));
-            // Wait while the listener is paused (back-pressure).
+          }
+
+          // Wait while the listener is paused (back-pressure).
+          Future<void> whilePaused() async {
             while (c.isPaused && !cancelled) {
               await Future<void>.delayed(const Duration(milliseconds: 10));
             }
+          }
+
+          Future<Int16List>? lookAhead(int i) {
+            if (i >= plan.length) return null;
+            return _synthCached(plan[i].piece, speaker, speed)..ignore();
+          }
+
+          var first = 0;
+          Future<Int16List>? next;
+          final backend = _backend;
+          if (lowLatency &&
+              plan.isNotEmpty &&
+              backend is TtsStreamBackend &&
+              !_cache.containsKey(_cacheKey(plan[0].piece, speaker, speed))) {
+            // The first piece in parts, as they are synthesized.
+            final p = plan[0];
+            final tail = p.pause ? pause : 0;
+            final parts = (backend as TtsStreamBackend).synthStream(
+                p.piece, speaker, speed,
+                nextRatio: plan.length > 1 && p.piece.isNotEmpty
+                    ? plan[1].piece.length / p.piece.length
+                    : 0);
+            // Queued behind the stream in the worker.
+            next = lookAhead(1);
+            final got = <Int16List>[];
+            var tailSent = false;
+            await for (final part in parts) {
+              if (cancelled) break;
+              got.add(part.pcm);
+              tailSent = part.isLast;
+              emit(p, part.pcm, part.isLast ? tail : 0);
+              await whilePaused();
+              if (cancelled) break;
+            }
+            if (cancelled) {
+              await next?.catchError((_) => Int16List(0));
+              return;
+            }
+            if (got.isNotEmpty) {
+              if (!tailSent && tail > 0) emit(p, Int16List(0), tail);
+              final all = Int16List(got.fold(0, (a, b) => a + b.length));
+              var o = 0;
+              for (final g in got) {
+                all.setAll(o, g);
+                o += g.length;
+              }
+              _cachePut(_cacheKey(p.piece, speaker, speed), all);
+            }
+            first = 1;
+          } else {
+            next = lookAhead(0);
+          }
+          for (var i = first; i < plan.length; i++) {
+            final pcm = await next!;
+            if (cancelled) return;
+            next = lookAhead(i + 1);
+            if (pcm.isEmpty) continue;
+            final p = plan[i];
+            emit(p, pcm, p.pause ? pause : 0);
+            await whilePaused();
             if (cancelled) {
               await next?.catchError((_) => Int16List(0));
               return;
@@ -323,7 +394,9 @@ class QazTts extends ModelEngine {
   }
 
   /// Reads [text] aloud through the speaker and completes when done (or
-  /// stopped). Playback starts after the first sentence is synthesized.
+  /// stopped). Playback starts as soon as the beginning of the first sentence
+  /// is synthesized (`tts-kk` version 2; with version 1, after the whole
+  /// first sentence).
   /// [current] and [level] follow playback.
   Future<void> speak(String text,
       {int speaker = 0,
@@ -363,7 +436,10 @@ class QazTts extends ModelEngine {
       var offset = 0;
       final done = Completer<void>();
       synth = synthesize(text,
-              speaker: speaker, speed: speed, sentencePause: sentencePause)
+              speaker: speaker,
+              speed: speed,
+              sentencePause: sentencePause,
+              lowLatency: true)
           .listen((c) {
         chunks.add((offset, c));
         offset += c.pcm.length;

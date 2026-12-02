@@ -22,6 +22,12 @@ typedef _SynthN = Pointer<Int16> Function(Pointer<Void>, Pointer<Utf8>, Uint32,
     Float, Pointer<Size>, Pointer<Pointer<Utf8>>);
 typedef QvSynthFn = Pointer<Int16> Function(Pointer<Void>, Pointer<Utf8>, int,
     double, Pointer<Size>, Pointer<Pointer<Utf8>>);
+typedef _StreamBeginN = Pointer<Void> Function(Pointer<Void>, Pointer<Utf8>,
+    Uint32, Float, Float, Pointer<Pointer<Utf8>>);
+typedef QvStreamBeginFn = Pointer<Void> Function(Pointer<Void>, Pointer<Utf8>,
+    int, double, double, Pointer<Pointer<Utf8>>);
+typedef QvStreamNextFn = Pointer<Int16> Function(Pointer<Void>, Pointer<Void>,
+    Pointer<Size>, Pointer<Int32>, Pointer<Pointer<Utf8>>);
 typedef _FeedI16N = Pointer<Utf8> Function(
     Pointer<Void>, Pointer<Int16>, Size, Uint32, Uint16);
 typedef QvFeedI16Fn = Pointer<Utf8> Function(
@@ -51,6 +57,12 @@ class QvLib {
         ttsNew = l.lookupFunction<_NewPathN, QvNewPathFn>('qv_tts_new'),
         ttsInfo = l.lookupFunction<QvPtrStrFn, QvPtrStrFn>('qv_tts_info'),
         ttsSynth = l.lookupFunction<_SynthN, QvSynthFn>('qv_tts_synthesize'),
+        ttsStreamBegin = l.lookupFunction<_StreamBeginN, QvStreamBeginFn>(
+            'qv_tts_stream_begin'),
+        ttsStreamNext = l.lookupFunction<QvStreamNextFn, QvStreamNextFn>(
+            'qv_tts_stream_next'),
+        ttsStreamFree =
+            l.lookupFunction<_VoidPtrN, QvVoidPtrFn>('qv_tts_stream_free'),
         ttsFree = l.lookupFunction<_VoidPtrN, QvVoidPtrFn>('qv_tts_free'),
         sttNew = l.lookupFunction<QvNewCfgFn, QvNewCfgFn>('qv_stt_new'),
         sttFeedI16 =
@@ -92,6 +104,9 @@ class QvLib {
   final QvNewPathFn ttsNew;
   final QvPtrStrFn ttsInfo;
   final QvSynthFn ttsSynth;
+  final QvStreamBeginFn ttsStreamBegin;
+  final QvStreamNextFn ttsStreamNext;
+  final QvVoidPtrFn ttsStreamFree;
   final QvVoidPtrFn ttsFree;
   final QvNewCfgFn sttNew;
   final QvFeedI16Fn sttFeedI16;

@@ -17,9 +17,32 @@ class PlanItem {
 
 /// Voice facts known after loading.
 class TtsInfo {
-  const TtsInfo(this.sampleRate, this.speakers);
+  const TtsInfo(this.sampleRate, this.speakers, {this.streaming = false});
   final int sampleRate;
   final List<String> speakers;
+
+  /// Whether the voice gives audio before a piece is finished (`tts-kk` v2).
+  final bool streaming;
+}
+
+/// One part of a piece from [TtsStreamBackend.synthStream].
+class TtsPart {
+  const TtsPart(this.pcm, {required this.isLast});
+  final Int16List pcm;
+
+  /// No more parts of this piece follow.
+  final bool isLast;
+}
+
+/// A [TtsBackend] that can hand out a piece in parts while it is still being
+/// synthesized, so playback starts sooner.
+abstract class TtsStreamBackend {
+  /// The audio of [piece] in order. Synthesis starts at the call, before the
+  /// stream is listened to; cancelling the subscription stops it. Played as
+  /// they arrive, the parts never leave a gap. [nextRatio] is the length of
+  /// the piece that will be synthesized next, relative to this one (0 = none).
+  Stream<TtsPart> synthStream(String piece, int speaker, double speed,
+      {double nextRatio = 0});
 }
 
 /// One recognized piece as returned by the engine.
@@ -141,7 +164,8 @@ abstract class _WorkerBackend {
   }
 }
 
-class NativeTtsBackend extends _WorkerBackend implements TtsBackend {
+class NativeTtsBackend extends _WorkerBackend
+    implements TtsBackend, TtsStreamBackend {
   NativeTtsBackend() : super('tts');
 
   @override
@@ -150,7 +174,35 @@ class NativeTtsBackend extends _WorkerBackend implements TtsBackend {
         await call('load', {'path': voicePath, 'threads': threads}) as Map;
     _loaded = true;
     return TtsInfo((r['sample_rate'] as num).toInt(),
-        [for (final s in r['speakers'] as List) '$s']);
+        [for (final s in r['speakers'] as List) '$s'],
+        streaming: r['streaming'] == true);
+  }
+
+  @override
+  Stream<TtsPart> synthStream(String piece, int speaker, double speed,
+      {double nextRatio = 0}) {
+    final token = QazCancelToken();
+    final c = StreamController<TtsPart>(onCancel: token.cancel);
+    final args = {
+      'piece': piece,
+      'speaker': speaker,
+      'speed': speed,
+      'nextRatio': nextRatio
+    };
+    call('synthStream', args, (p) {
+      final l = p as List;
+      if (c.isClosed) return;
+      c.add(TtsPart((l[0] as TransferableTypedData).materialize().asInt16List(),
+          isLast: l[1] == true));
+    }, token)
+        .then((_) {
+      if (!c.isClosed) c.close();
+    }, onError: (Object e, StackTrace st) {
+      if (c.isClosed) return;
+      if (!token.isCancelled) c.addError(e, st);
+      c.close();
+    });
+    return c.stream;
   }
 
   @override
@@ -266,7 +318,7 @@ class NativePunctBackend extends _WorkerBackend implements PunctBackend {
 // ───────────────────────────── mocks ─────────────────────────────
 
 /// Fake voice: a tone per piece, length proportional to the text.
-class MockTtsBackend implements TtsBackend {
+class MockTtsBackend implements TtsBackend, TtsStreamBackend {
   MockTtsBackend({this.sampleRate = 22050});
   final int sampleRate;
   bool _loaded = false;
@@ -306,6 +358,19 @@ class MockTtsBackend implements TtsBackend {
     final f = 180.0 + 20 * speaker;
     return Int16List.fromList(List.generate(
         n, (i) => (math.sin(2 * math.pi * f * i / sampleRate) * 8000).round()));
+  }
+
+  /// The tone of [synth] in three parts.
+  @override
+  Stream<TtsPart> synthStream(String piece, int speaker, double speed,
+      {double nextRatio = 0}) async* {
+    final pcm = await synth(piece, speaker, speed);
+    final cuts = [0, pcm.length ~/ 6, pcm.length ~/ 2, pcm.length];
+    for (var i = 0; i < 3; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      yield TtsPart(Int16List.sublistView(pcm, cuts[i], cuts[i + 1]),
+          isLast: i == 2);
+    }
   }
 
   @override

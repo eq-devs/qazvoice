@@ -4,8 +4,9 @@ On-device **Kazakh text-to-speech and speech recognition** for Flutter.
 Everything runs on the phone. After a one-time model download, no network is needed.
 
 - **TTS**: 6 natural voices (Piper VITS, 22 kHz). Streams sentence by sentence and
-  starts speaking after the first one. Built-in playback with sentence
-  highlighting and a level meter. Export to WAV or M4A.
+  starts speaking while the first sentence is still being synthesized (on devices
+  fast enough for that). Built-in playback with sentence highlighting and a level
+  meter. Export to WAV or M4A.
 - **STT**: FastConformer transducer with Silero VAD. Live microphone with interim
   results. Optional punctuation, numbers as digits, Latin output and hotwords.
   Transcribes audio and video files (wav, mp3, m4a, ogg, flac, mp4…).
@@ -69,6 +70,23 @@ Accuracy on FLEURS Kazakh read speech (word error rate): `stt-kk` 9.3%,
 29× faster than real time; the voice speaks after about
 0.8 s and synthesizes 1.1–1.6× faster than real time (slower when the phone is hot,
 and on lower-end phones).
+
+Since 0.0.5 the voice (`tts-kk` version 2) comes as two files, a text encoder and a
+vocoder. `speak` runs the vocoder on the first sentence in up to three chunks and
+plays each chunk as soon as it exists. The chunks are sized from the speed measured
+on the device (with a 40% margin), so that playback does not run out of audio and the
+next sentence is ready in time; a device too slow for that gets the whole sentence at
+once, as before. The waveform is the same as without chunking; only the loudness of
+that first sentence is set from the speaker's earlier sentences instead of its own
+peak. On an Apple M4 Pro (2 threads) the first
+audio of a 3–5 s sentence comes after 0.19–0.26 s instead of 0.8–1.4 s, and the voice
+loads in 0.41 s instead of 0.77 s. The 0.8 s above was measured with version 1; the
+gain on a phone depends on how much faster than real time it synthesizes, and has not
+been measured yet.
+
+An app that already has version 1 installed keeps working with it (whole sentences).
+`QazVoice.model('tts-kk').updateAvailable` is then true, and `download()` installs
+version 2 (119 MB).
 
 ## Quick start
 
@@ -166,6 +184,8 @@ tts.level;       // Stream<double> 0..1 for a level meter
 
 // Raw audio.
 await for (final chunk in tts.synthesize(text)) { /* chunk.pcm: Int16List */ }
+// For your own player: the first sentence arrives in several chunks, early.
+await for (final chunk in tts.synthesize(text, lowLatency: true)) { /* play chunk.pcm */ }
 final pcm = await tts.synthesizeAll(text);
 final wavBytes = QazTts.toWav(pcm, tts.sampleRate);
 await tts.saveAudio('/path/out.m4a', text, format: QazAudioFormat.m4a);

@@ -5,28 +5,37 @@
 const String defaultCatalogJson = r'''
 {
   "schema": 1,
-  "updated": "2026-11-20b",
+  "updated": "2026-12-03",
   "models": {
     "tts-kk": {
-      "version": 1,
+      "version": 2,
       "kind": "tts",
-      "release": "tts-kk-v1",
+      "release": "tts-kk-v2",
       "name": {
         "en": "Kazakh voice",
         "kk": "Қазақша дауыс"
       },
       "license": "CC-BY-4.0",
-      "attribution": "Kazakh voice: Piper kk_KZ-issai-high, trained on data from Mussakhojayeva, S., Janaliyeva, A., Mirzakhmetov, A., Khassanov, Y., Varol, H.A. (2021) \"KazakhTTS: An Open-Source Kazakh Text-to-Speech Synthesis Dataset\", Proc. Interspeech 2021, ISSAI, Nazarbayev University, Kazakhstan. CC BY 4.0.",
-      "minPlugin": "0.0.1",
+      "attribution": "Kazakh voice: Piper kk_KZ-issai-high, trained on data from Mussakhojayeva, S., Janaliyeva, A., Mirzakhmetov, A., Khassanov, Y., Varol, H.A. (2021) \"KazakhTTS: An Open-Source Kazakh Text-to-Speech Synthesis Dataset\", Proc. Interspeech 2021, ISSAI, Nazarbayev University, Kazakhstan. CC BY 4.0. The ONNX file is split into two (text encoder and vocoder); the weights are unchanged.",
+      "minPlugin": "0.0.5",
       "ramMb": 400,
       "files": [
         {
-          "name": "voice.onnx",
-          "size": 127864258,
-          "sha256": "4dee767c893e8535da821447d12cb030e3569e11254c14030a1da5d8b2222c16",
+          "name": "voice.encoder.onnx",
+          "size": 69465808,
+          "sha256": "1adf6b4f4ff7fff1f5ef305e8a8682a7c725e99c8c89ea9a4f6bde1e27351a9c",
           "zst": {
-            "size": 118819795,
-            "sha256": "2b08f3704d7a877fe9760c9b5ecf0a9708485609a5e86a17499aed1ea2da3898"
+            "size": 64484843,
+            "sha256": "b7d66d4e734d1dfefc942015ce2a608e51758b81fd25a8a60c20e69fb17c5584"
+          }
+        },
+        {
+          "name": "voice.decoder.onnx",
+          "size": 58419025,
+          "sha256": "0e5fe36bfde2632c66ec4a79d3905796da0efb5184045b669ad9e293fd920c7d",
+          "zst": {
+            "size": 54326141,
+            "sha256": "ee8d73a33e7e4327fd39273ddc5a9ad59a9f4b32f0678c21bb1e18fad843a003"
           }
         },
         {

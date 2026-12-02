@@ -7,6 +7,8 @@ library;
 export 'src/backends.dart'
     show
         TtsBackend,
+        TtsStreamBackend,
+        TtsPart,
         SttBackend,
         PunctBackend,
         MockTtsBackend,

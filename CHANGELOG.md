@@ -1,3 +1,25 @@
+## 0.0.5
+
+- Speech starts sooner. The voice is now two files (`tts-kk` version 2: text
+  encoder and vocoder), and `speak` plays the beginning of the first sentence
+  while the rest is still being synthesized. The chunks are sized from the speed
+  measured on the device (with a 40% margin), so that playback does not run out
+  of audio and the next sentence is ready in time; a device that is too slow
+  gets whole sentences, as before. The waveform is unchanged; the loudness of a sentence played this way
+  is set from the speaker's earlier sentences (its own peak is not known yet)
+  and eased down if it turns out louder. On an Apple M4 Pro (2 threads) the first
+  audio of a 3–5 s sentence comes after 0.19–0.26 s instead of 0.8–1.4 s. Not
+  measured on phones yet: the gain grows with how much faster than real time the
+  device synthesizes, and is small on a phone that manages only 1.1–1.6×.
+- The voice loads faster (0.41 s instead of 0.77 s on the same Mac): two smaller
+  graphs, stored with ONNX Runtime's graph optimizations already applied.
+- `QazTts.synthesize(text, lowLatency: true)` gives the same early chunks to your
+  own player. Without the flag it returns one chunk per piece, as before.
+- Apps that have `tts-kk` version 1 installed keep working with it.
+  `QazModel.updateAvailable` is true for it and `download()` installs version 2
+  (119 MB download, same size on disk).
+- For custom backends: `TtsStreamBackend` (optional) and `TtsInfo.streaming`.
+
 ## 0.0.4
 
 - More accurate recognition: the default model's word error rate on FLEURS Kazakh

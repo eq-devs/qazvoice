@@ -46,7 +46,7 @@ void main() {
       expect(m.downloadSize, greaterThan(100 << 20));
       expect(() => QazVoice.model('nope'), throwsArgumentError);
       expect(QazVoice.attributions.first.text, isNotEmpty);
-      expect(QazVoice.version, '0.0.4');
+      expect(QazVoice.version, '0.0.5');
     });
 
     test('download goes through progress to installed', () async {
@@ -58,7 +58,7 @@ void main() {
       await m.download();
       await sub.cancel();
       expect(m.isInstalled, isTrue);
-      expect(m.installedVersion, 1);
+      expect(m.installedVersion, 2);
       expect(states.whereType<Downloading>(), isNotEmpty);
       expect(states.whereType<Verifying>(), hasLength(1));
       expect(states.last, isA<Installed>());
@@ -67,6 +67,20 @@ void main() {
       // Downloading an installed model is a no-op.
       await m.download();
       expect(await QazVoice.storageUsed, m.diskSize);
+    });
+
+    test('an installed older version keeps working and offers the update',
+        () async {
+      await setUpMock(installed: {'tts-kk': 1});
+      final m = QazVoice.model('tts-kk');
+      expect(m.isInstalled, isTrue);
+      expect(m.updateAvailable, isTrue);
+      final tts = await QazTts.open();
+      expect(await tts.synthesizeAll('Сәлем.'), isNotEmpty);
+      await tts.close();
+      await m.download();
+      expect(m.installedVersion, 2);
+      expect(m.updateAvailable, isFalse);
     });
 
     test('concurrent download calls share one future and one job', () async {
@@ -207,6 +221,42 @@ void main() {
       expect(chunks.map((c) => c.index), [0, 1]);
       final all = await tts.synthesizeAll(text);
       expect(all.length, chunks.fold<int>(0, (a, c) => a + c.pcm.length));
+    });
+
+    test('lowLatency delivers the first piece in parts with the same audio',
+        () async {
+      const text = 'Бірінші сөйлем. Екінші сөйлем.';
+      final plain = await QazTts.open(cacheBytes: 0);
+      final whole = await plain.synthesizeAll(text, speaker: 1);
+      await plain.close();
+      final chunks =
+          await tts.synthesize(text, speaker: 1, lowLatency: true).toList();
+      expect(chunks.map((c) => c.index), [0, 1, 2, 3]);
+      expect(chunks.map((c) => c.text), [
+        'Бірінші сөйлем.',
+        'Бірінші сөйлем.',
+        'Бірінші сөйлем.',
+        'Екінші сөйлем.'
+      ]);
+      // The sentence pause comes once, at the end of the piece.
+      expect(chunks.map((c) => c.pauseSamples),
+          [0, 0, tts.sampleRate ~/ 4, tts.sampleRate ~/ 4]);
+      expect([for (final c in chunks) ...c.pcm], whole);
+      // A piece that is already cached comes whole.
+      final again =
+          await tts.synthesize(text, speaker: 1, lowLatency: true).toList();
+      expect(again, hasLength(2));
+      expect([for (final c in again) ...c.pcm], whole);
+    });
+
+    test('a cancelled lowLatency stream stops and the engine stays usable',
+        () async {
+      final sub = tts
+          .synthesize('Ұзын мәтін осында. ' * 5, lowLatency: true)
+          .listen(null);
+      await Future<void>.delayed(const Duration(milliseconds: 2));
+      await sub.cancel();
+      expect(await tts.synthesizeAll('Бір.'), isNotEmpty);
     });
 
     test('rejects bad arguments', () {
