@@ -95,18 +95,31 @@ class QazTts extends ModelEngine {
   static String _cacheKey(String piece, int speaker, double speed) =>
       '$speaker|${speed.toStringAsFixed(3)}|$piece';
 
+  /// [stop] stops the synthesis while it runs, where the backend can; a
+  /// stopped piece throws [QazCancelled] and is not cached.
   Future<Int16List> _synthCached(
-      String piece, int speaker, double speed) async {
-    if (_cacheLimit <= 0) return _backend.synth(piece, speaker, speed);
+      String piece, int speaker, double speed, QazCancelToken stop) async {
+    if (_cacheLimit <= 0) return _synth(piece, speaker, speed, stop);
     final key = _cacheKey(piece, speaker, speed);
     final hit = _cache.remove(key);
     if (hit != null) {
       _cache[key] = hit; // most recently used
       return hit;
     }
-    final pcm = await _backend.synth(piece, speaker, speed);
+    final pcm = await _synth(piece, speaker, speed, stop);
+    if (stop.isCancelled) return pcm;
     _cachePut(key, pcm);
     return pcm;
+  }
+
+  Future<Int16List> _synth(
+      String piece, int speaker, double speed, QazCancelToken stop) {
+    final b = _backend;
+    if (b is TtsCancellableBackend) {
+      return (b as TtsCancellableBackend)
+          .synthCancellable(piece, speaker, speed, stop);
+    }
+    return b.synth(piece, speaker, speed);
   }
 
   void _cachePut(String key, Int16List pcm) {
@@ -238,6 +251,9 @@ class QazTts extends ModelEngine {
     _checkArgs(speaker, speed);
     late StreamController<TtsChunk> c;
     var cancelled = false;
+    // Stops the synthesis running for this stream inside the engine, so a
+    // cancel does not wait for the sentence to finish.
+    final stop = QazCancelToken();
     Future<void> run() async {
       try {
         await use(() async {
@@ -267,7 +283,8 @@ class QazTts extends ModelEngine {
 
           Future<Int16List>? lookAhead(int i) {
             if (i >= plan.length) return null;
-            return _synthCached(plan[i].piece, speaker, speed)..ignore();
+            return _synthCached(plan[i].piece, speaker, speed, stop)
+              ..ignore();
           }
 
           var first = 0;
@@ -280,11 +297,14 @@ class QazTts extends ModelEngine {
             // The first piece in parts, as they are synthesized.
             final p = plan[0];
             final tail = p.pause ? pause : 0;
-            final parts = (backend as TtsStreamBackend).synthStream(
-                p.piece, speaker, speed,
-                nextRatio: plan.length > 1 && p.piece.isNotEmpty
-                    ? plan[1].piece.length / p.piece.length
-                    : 0);
+            final nextRatio = plan.length > 1 && p.piece.isNotEmpty
+                ? plan[1].piece.length / p.piece.length
+                : 0.0;
+            final parts = backend is TtsCancellableBackend
+                ? (backend as TtsCancellableBackend).synthStreamCancellable(
+                    p.piece, speaker, speed, nextRatio, stop)
+                : (backend as TtsStreamBackend)
+                    .synthStream(p.piece, speaker, speed, nextRatio: nextRatio);
             // Queued behind the stream in the worker.
             next = lookAhead(1);
             final got = <Int16List>[];
@@ -338,7 +358,10 @@ class QazTts extends ModelEngine {
 
     c = StreamController<TtsChunk>(
       onListen: () => unawaited(run()),
-      onCancel: () => cancelled = true,
+      onCancel: () {
+        cancelled = true;
+        stop.cancel();
+      },
     );
     return c.stream;
   }

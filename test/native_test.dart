@@ -152,5 +152,76 @@ void main() {
       await QazText.releasePunctuation();
       await dir.delete(recursive: true);
     }, timeout: const Timeout(Duration(minutes: 2)));
+
+    // Stopping a long sentence: before 0.0.6 the engine finished the sentence
+    // (seconds) before it took the next request.
+    test('stop in the middle of a long sentence frees the engine at once',
+        () async {
+      final tts = await QazTts.open(preload: true);
+      const long = 'Бүгін Алматыда ауа райы өте жақсы болады, күн ашық, жел '
+          'әлсіз, сондықтан саябақта серуендеуге, балалармен ойнауға, '
+          'достармен кездесуге және таудың етегіндегі көлге дейін жаяу '
+          'баруға болады, ал кешке қарай салқындайды.';
+      // Each run with its own speed, so the cache never answers.
+      var speed = 1.0;
+      double nextSpeed() => speed += 0.01;
+      final sw = Stopwatch()..start();
+      final full = await tts.synthesizeAll(long, speed: nextSpeed());
+      final whole = sw.elapsedMilliseconds;
+      sw.reset();
+      await tts.synthesizeAll('Сәлем.', speed: nextSpeed());
+      final short = sw.elapsedMilliseconds;
+      // ignore: avoid_print
+      print('long sentence ${full.length / 22050} s in $whole ms; short $short ms');
+      for (final lowLatency in [false, true]) {
+        for (final at in [0.2, 0.5, 0.8]) {
+          final s = nextSpeed();
+          final sub =
+              tts.synthesize(long, speed: s, lowLatency: lowLatency).listen(null);
+          await Future<void>.delayed(
+              Duration(milliseconds: (whole * at).round()));
+          sw.reset();
+          await sub.cancel();
+          // The next request runs as soon as the stop lands.
+          final next = await tts.synthesizeAll('Сәлем.', speed: nextSpeed());
+          final took = sw.elapsedMilliseconds;
+          // ignore: avoid_print
+          print('lowLatency=$lowLatency stop at ${(at * 100).round()}%: next '
+              'request done after $took ms (would wait '
+              '${(whole * (1 - at)).round()} ms + $short ms)');
+          expect(next, isNotEmpty);
+          expect(took, lessThan(short + 400));
+          // The stopped sentence was not cached half-done.
+          final again = await tts.synthesizeAll(long, speed: s);
+          expect(again.length, closeTo(full.length, full.length * 0.3));
+        }
+      }
+      await tts.close();
+    }, timeout: const Timeout(Duration(minutes: 3)));
+
+    test('stop / synthesize storm and close while synthesizing', () async {
+      var tts = await QazTts.open(preload: true);
+      const text = 'Бірінші сөйлем осында, ол біршама ұзын. Екінші сөйлем. '
+          'Үшінші сөйлем де бар.';
+      for (var i = 0; i < 20; i++) {
+        final sub = tts
+            .synthesize(text, speed: 1.0 + i * 0.01, lowLatency: i.isEven)
+            .listen(null);
+        await Future<void>.delayed(Duration(milliseconds: 37 * (i % 7)));
+        await sub.cancel();
+      }
+      expect(await tts.synthesizeAll('Жұмыс істейді.', speed: 0.9), isNotEmpty);
+      // Close while a long synthesis runs: returns quickly, nothing crashes.
+      tts.synthesize(text * 4, speed: 0.7).listen(null, onError: (_) {});
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final sw = Stopwatch()..start();
+      await tts.close();
+      // ignore: avoid_print
+      print('close while synthesizing: ${sw.elapsedMilliseconds} ms');
+      expect(sw.elapsedMilliseconds, lessThan(1500));
+      tts = await QazTts.open(preload: true);
+      expect(await tts.synthesizeAll('Тағы да.'), isNotEmpty);
+      await tts.close();
+    }, timeout: const Timeout(Duration(minutes: 3)));
   }, skip: skipModels);
 }

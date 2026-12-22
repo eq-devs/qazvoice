@@ -11,7 +11,7 @@ fn main() {
     let mut pcm = vec![0i16; 11025];
     for it in plan.as_array().unwrap() {
         let mut n = 0usize;
-        let p = unsafe { qv_tts_synthesize(tts, CString::new(it["piece"].as_str().unwrap()).unwrap().as_ptr(), 3, 1.0, &mut n, &mut err) };
+        let p = unsafe { qv_tts_synthesize(tts, CString::new(it["piece"].as_str().unwrap()).unwrap().as_ptr(), 3, 1.0, 0, &mut n, &mut err) };
         pcm.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
         unsafe { qv_pcm_free(p, n) };
     }

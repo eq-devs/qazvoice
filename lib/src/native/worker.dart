@@ -12,6 +12,10 @@ import 'ffi.dart';
 /// A background isolate that owns one native engine. Every model load,
 /// inference call and file read runs there, never on the UI isolate.
 /// Requests are served one at a time, in order; `cancel` is served at once.
+///
+/// The worker isolate cannot read a cancel message while it is inside a long
+/// native call. For the voice, the calling isolate therefore also stops the
+/// request in the engine itself, through a native canceller ([adoptCanceller]).
 class NativeWorker {
   NativeWorker._(this._iso, this._send, this._recv, this.kind);
 
@@ -57,6 +61,45 @@ class NativeWorker {
 
   List<void Function()> _closers = const [];
 
+  /// Native canceller of the engine (voice only), owned by this isolate.
+  Pointer<Void> _canceller = nullptr;
+
+  /// Takes ownership of the native canceller at [address] (from the worker's
+  /// `load`), replacing an earlier one. Only this isolate uses and frees it,
+  /// and it stays valid after the engine is freed, so a cancel can never reach
+  /// freed memory.
+  void adoptCanceller(int address) {
+    _freeCanceller();
+    if (address == 0) return;
+    final c = Pointer<Void>.fromAddress(address);
+    if (_dead) {
+      _ffi?.ttsCancellerFree(c);
+      return;
+    }
+    _canceller = c;
+  }
+
+  QvLib? get _ffi {
+    try {
+      return QvLib.instance;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _freeCanceller() {
+    final c = _canceller;
+    if (c == nullptr) return;
+    _canceller = nullptr;
+    _ffi?.ttsCancellerFree(c);
+  }
+
+  /// Stops request [id] inside the native engine if it runs there now, or
+  /// when it begins there; any other request is unaffected.
+  void _cancelNative(int id) {
+    if (_canceller != nullptr) _ffi?.ttsCancel(_canceller, id);
+  }
+
   /// Number of requests not answered yet.
   int get pending => _pending.length;
 
@@ -71,7 +114,9 @@ class NativeWorker {
     final p = _Pending(onProgress);
     _pending[id] = p;
     void onCancel() {
-      if (_pending.containsKey(id)) _send.send([id, '__cancel', id]);
+      if (!_pending.containsKey(id)) return;
+      _send.send([id, '__cancel', id]);
+      _cancelNative(id);
     }
 
     cancelToken?.addListener(onCancel);
@@ -108,6 +153,7 @@ class NativeWorker {
     for (final c in _closers) {
       c();
     }
+    _freeCanceller();
   }
 
   /// Frees the native engine and stops the isolate.
@@ -117,6 +163,7 @@ class NativeWorker {
     // native engine) is served promptly instead of after a long job.
     for (final id in _pending.keys) {
       _send.send([id, '__cancel', id]);
+      _cancelNative(id);
     }
     try {
       await call('__dispose').timeout(const Duration(seconds: 30));
@@ -211,13 +258,19 @@ class _TtsHandler extends _Handler {
       case 'plan':
         return lib.textJson(lib.ttsPlanFn, a['text'] as String);
       case 'load':
+        var canceller = 0;
         if (_h == nullptr) {
           final path = a['path'] as String;
           final threads = a['threads'] as int;
           _h = lib.create((err) => using((arena) =>
               lib.ttsNew(path.toNativeUtf8(allocator: arena), threads, err)));
+          // Handed to the calling isolate, which owns and frees it.
+          canceller = lib.ttsCanceller(_h).address;
         }
-        return lib.takeJson(lib.ttsInfo(_h));
+        return {
+          ...(lib.takeJson(lib.ttsInfo(_h)) as Map),
+          'canceller': canceller
+        };
       case 'unload':
         dispose();
         return null;
@@ -231,14 +284,10 @@ class _TtsHandler extends _Handler {
         return using((arena) {
           final n = arena<Size>()..value = 0;
           final err = arena<Pointer<Utf8>>()..value = nullptr;
-          final p = lib.ttsSynth(
-              _h, piece.toNativeUtf8(allocator: arena), speaker, speed, n, err);
+          final p = lib.ttsSynth(_h, piece.toNativeUtf8(allocator: arena),
+              speaker, speed, ctx.id, n, err);
           if (p == nullptr) {
-            if (err.value != nullptr) {
-              // Throws the engine's error; frees the string either way.
-              lib.takeJson(err.value);
-              throw const QazEngineError('synthesis failed', kind: 'inference');
-            }
+            if (err.value != nullptr) _throw(err.value);
             return null;
           }
           final pcm = lib.takePcm(p, n.value);
@@ -263,11 +312,9 @@ class _TtsHandler extends _Handler {
           a['speaker'] as int,
           (a['speed'] as num).toDouble(),
           (a['nextRatio'] as num).toDouble(),
+          ctx.id,
           err);
-      if (s == nullptr && err.value != nullptr) {
-        lib.takeJson(err.value);
-        throw const QazEngineError('synthesis failed', kind: 'inference');
-      }
+      if (s == nullptr && err.value != nullptr) _throw(err.value);
       return s;
     });
     if (st == nullptr) return null; // nothing to say
@@ -282,10 +329,7 @@ class _TtsHandler extends _Handler {
           final err = arena<Pointer<Utf8>>()..value = nullptr;
           final p = lib.ttsStreamNext(_h, st, n, isLast, err);
           if (p == nullptr) {
-            if (err.value != nullptr) {
-              lib.takeJson(err.value);
-              throw const QazEngineError('synthesis failed', kind: 'inference');
-            }
+            if (err.value != nullptr) _throw(err.value);
             return true;
           }
           final pcm = lib.takePcm(p, n.value);
@@ -300,6 +344,18 @@ class _TtsHandler extends _Handler {
     } finally {
       lib.ttsStreamFree(st);
     }
+  }
+
+  /// Throws the engine's error in [e] (freeing it): [QazCancelled] when the
+  /// request was stopped through the canceller, else a [QazEngineError].
+  Never _throw(Pointer<Utf8> e) {
+    try {
+      lib.takeJson(e);
+    } on QazEngineError catch (x) {
+      if (x.kind == 'cancelled') throw const QazCancelled();
+      rethrow;
+    }
+    throw const QazEngineError('synthesis failed', kind: 'inference');
   }
 
   @override

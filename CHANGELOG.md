@@ -1,3 +1,17 @@
+## 0.0.6
+
+- `QazTts.stop()` and cancelling a `synthesize` stream now stop the synthesis
+  inside the engine, in the middle of a sentence. Before, the engine finished
+  the sentence it was working on (seconds for a long one) before it took the
+  next request. On an Apple M4 Pro the running synthesis now ends 15–90 ms
+  after the stop; the next request starts at once. A stopped sentence is not
+  cached. `close()` while speaking returns at once too.
+- Currency before an amount is read after the whole amount: "$1 000 000" →
+  "бір миллион доллар", "$3,5" → "үш бүтін оннан бес доллар", "$5 млн" →
+  "бес миллион доллар". Before, only the first group of digits was read as the
+  amount.
+- The install snippet in the README pointed at `^0.0.1`.
+
 ## 0.0.5
 
 - Speech starts sooner. The voice is now two files (`tts-kk` version 2: text

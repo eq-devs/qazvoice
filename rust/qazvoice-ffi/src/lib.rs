@@ -236,9 +236,23 @@ pub unsafe extern "C" fn qv_split(s: *const c_char) -> *mut c_char {
 
 pub struct QvTts {
     voice: Mutex<tts::Voice>,
+    /// Outside the lock: a stop must not wait for the run it stops.
+    stopper: tts::Stopper,
     sample_rate: u32,
     speakers: Vec<String>,
     streaming: bool,
+}
+
+/// Stops a voice's requests from any thread; see [`qv_tts_canceller`].
+pub struct QvTtsCanceller(tts::Stopper);
+
+/// The failure of a request: `cancelled` when [`qv_tts_cancel`] stopped it.
+fn tts_err(t: &QvTts, e: &qazstt_core::BackendError) -> Value {
+    if t.stopper.is_stopped() {
+        err_json("cancelled", "synthesis stopped")
+    } else {
+        err_json(backend_kind(e), e)
+    }
 }
 
 /// One piece being synthesized chunk by chunk (see [`qv_tts_stream_begin`]).
@@ -263,7 +277,7 @@ pub unsafe extern "C" fn qv_tts_new(path: *const c_char, threads: u32, err_out: 
         tts::Voice::load(Path::new(&path), threads)
     }));
     match r {
-        Ok(Ok(v)) => Box::into_raw(Box::new(QvTts { sample_rate: v.sample_rate(), speakers: v.speakers().to_vec(), streaming: v.can_stream(), voice: Mutex::new(v) })),
+        Ok(Ok(v)) => Box::into_raw(Box::new(QvTts { sample_rate: v.sample_rate(), speakers: v.speakers().to_vec(), streaming: v.can_stream(), stopper: v.stopper(), voice: Mutex::new(v) })),
         Ok(Err(e)) => {
             write_err(err_out, err_json(backend_kind(&e), &e));
             std::ptr::null_mut()
@@ -316,7 +330,8 @@ pub unsafe extern "C" fn qv_tts_plan(s: *const c_char) -> *mut c_char {
 /// One planned piece → 16-bit mono PCM at the voice's sample rate.
 /// Returns the buffer (free with [`qv_pcm_free`]) and its length in `*out_len`;
 /// null with `*out_len == 0` when there is nothing to say; null with `*err_out`
-/// set on failure.
+/// set on failure (kind `cancelled` when [`qv_tts_cancel`] stopped `request`).
+/// `request` numbers the caller's requests, growing; see [`qv_tts_cancel`].
 ///
 /// # Safety
 /// `h` from [`qv_tts_new`]; `piece` a valid string; `out_len` valid; `err_out` null or valid.
@@ -326,6 +341,7 @@ pub unsafe extern "C" fn qv_tts_synthesize(
     piece: *const c_char,
     speaker: u32,
     speed: f32,
+    request: u64,
     out_len: *mut usize,
     err_out: *mut *mut c_char,
 ) -> *mut i16 {
@@ -350,7 +366,9 @@ pub unsafe extern "C" fn qv_tts_synthesize(
             return Ok(Vec::new());
         }
         let opts = tts::SynthOptions { speaker: Some(speaker as usize), speed, ..Default::default() };
-        lock(&t.voice).synthesize_phonemes(&ph, &opts)
+        let mut voice = lock(&t.voice);
+        t.stopper.begin(request);
+        voice.synthesize_phonemes(&ph, &opts)
     }));
     match r {
         Ok(Ok(audio)) => {
@@ -360,7 +378,7 @@ pub unsafe extern "C" fn qv_tts_synthesize(
             pcm_out(&audio, out_len)
         }
         Ok(Err(e)) => {
-            write_err(err_out, err_json(backend_kind(&e), &e));
+            write_err(err_out, tts_err(t, &e));
             std::ptr::null_mut()
         }
         Err(e) => {
@@ -388,6 +406,7 @@ fn pcm_out(audio: &[f32], out_len: *mut usize) -> *mut i16 {
 ///
 /// Returns a stream for [`qv_tts_stream_next`] (free with [`qv_tts_stream_free`]);
 /// null when there is nothing to say; null with `*err_out` set on failure.
+/// `request` as for [`qv_tts_synthesize`]; it covers the chunks of the stream.
 ///
 /// # Safety
 /// `h` from [`qv_tts_new`]; `piece` a valid string; `err_out` null or valid.
@@ -398,6 +417,7 @@ pub unsafe extern "C" fn qv_tts_stream_begin(
     speaker: u32,
     speed: f32,
     next_ratio: f32,
+    request: u64,
     err_out: *mut *mut c_char,
 ) -> *mut QvTtsStream {
     if h.is_null() {
@@ -418,13 +438,15 @@ pub unsafe extern "C" fn qv_tts_stream_begin(
             return Ok(None);
         }
         let opts = tts::SynthOptions { speaker: Some(speaker as usize), speed, ..Default::default() };
-        lock(&t.voice).stream(&ph, &opts, if next_ratio.is_finite() { next_ratio } else { 0.0 }).map(Some)
+        let mut voice = lock(&t.voice);
+        t.stopper.begin(request);
+        voice.stream(&ph, &opts, if next_ratio.is_finite() { next_ratio } else { 0.0 }).map(Some)
     }));
     match r {
         Ok(Ok(Some(s))) => Box::into_raw(Box::new(QvTtsStream(s))),
         Ok(Ok(None)) => std::ptr::null_mut(),
         Ok(Err(e)) => {
-            write_err(err_out, err_json(backend_kind(&e), &e));
+            write_err(err_out, tts_err(t, &e));
             std::ptr::null_mut()
         }
         Err(e) => {
@@ -474,7 +496,7 @@ pub unsafe extern "C" fn qv_tts_stream_next(
         }
         Ok(Ok(_)) => std::ptr::null_mut(),
         Ok(Err(e)) => {
-            write_err(err_out, err_json(backend_kind(&e), &e));
+            write_err(err_out, tts_err(t, &e));
             std::ptr::null_mut()
         }
         Err(e) => {
@@ -490,6 +512,43 @@ pub unsafe extern "C" fn qv_tts_stream_next(
 pub unsafe extern "C" fn qv_tts_stream_free(s: *mut QvTtsStream) {
     if !s.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(s))));
+    }
+}
+
+/// A canceller for the voice `h`: [`qv_tts_cancel`] through it stops the
+/// voice's requests from any thread while another thread is inside a call.
+/// It stays valid after [`qv_tts_free`]; free it with [`qv_tts_canceller_free`].
+///
+/// # Safety
+/// `h` must come from [`qv_tts_new`].
+#[no_mangle]
+pub unsafe extern "C" fn qv_tts_canceller(h: *const QvTts) -> *mut QvTtsCanceller {
+    if h.is_null() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(QvTtsCanceller((*h).stopper.clone())))
+}
+
+/// Stops request `request` of the canceller's voice: a running
+/// [`qv_tts_synthesize`] or stream call fails within milliseconds with kind
+/// `cancelled`, and so do later calls for that request. A request not begun
+/// yet fails when it begins; a finished request, or any other, is unaffected.
+///
+/// # Safety
+/// `c` null or from [`qv_tts_canceller`], not freed.
+#[no_mangle]
+pub unsafe extern "C" fn qv_tts_cancel(c: *const QvTtsCanceller, request: u64) {
+    if !c.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| (*c).0.cancel(request)));
+    }
+}
+
+/// # Safety
+/// `c` null or from [`qv_tts_canceller`], not used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn qv_tts_canceller_free(c: *mut QvTtsCanceller) {
+    if !c.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(c))));
     }
 }
 

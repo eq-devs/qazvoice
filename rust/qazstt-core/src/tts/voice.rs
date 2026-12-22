@@ -2,8 +2,9 @@
 //! `scales` [noise, length, noise_w] f32, optional `sid` [1]; output `output` f32 audio.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use ort::session::Session;
+use ort::session::{RunOptions, Session};
 use ort::value::Tensor;
 
 use super::{text, SynthOptions, VoiceConfig};
@@ -37,6 +38,87 @@ pub struct Voice {
     frame_cost: Option<f32>,
     /// Usual raw peak of an utterance, per speaker id (smoothed).
     peaks: std::collections::HashMap<i64, f32>,
+    /// Run options of every run of this voice; [`Stopper`] terminates them.
+    stop: Stopper,
+}
+
+/// Stops a [`Voice`]'s synthesis from another thread, inside a run instead of
+/// after it: the running network call fails within one graph node
+/// (milliseconds). Requests are numbered by the caller, which starts each one
+/// with [`Stopper::begin`]; [`Stopper::cancel`] then only ever stops the
+/// request it names.
+#[derive(Clone)]
+pub struct Stopper(Arc<StopShared>);
+
+struct StopShared {
+    run: RunOptions,
+    state: Mutex<StopState>,
+}
+
+#[derive(Default)]
+struct StopState {
+    /// The request the voice works for now (the latest begun).
+    running: Option<u64>,
+    /// `running` was cancelled: its runs fail.
+    stopped: bool,
+    /// Requests cancelled before they began.
+    early: Vec<u64>,
+}
+
+impl Stopper {
+    fn new() -> Result<Self, BackendError> {
+        let run = crate::backend::fastconformer::new_run_options().map_err(|e| BackendError::ModelLoad(e.to_string()))?;
+        Ok(Self(Arc::new(StopShared { run, state: Mutex::new(StopState::default()) })))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, StopState> {
+        self.0.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts request `id` (ids grow): a stop aimed at an earlier request no
+    /// longer applies. Returns false when `id` was cancelled before it began;
+    /// its runs then fail at once.
+    pub fn begin(&self, id: u64) -> bool {
+        let mut s = self.state();
+        s.early.retain(|&e| e >= id);
+        let cancelled = match s.early.iter().position(|&e| e == id) {
+            Some(i) => {
+                s.early.swap_remove(i);
+                true
+            }
+            None => false,
+        };
+        s.running = Some(id);
+        s.stopped = cancelled;
+        let _ = if cancelled { self.0.run.terminate() } else { self.0.run.unterminate() };
+        !cancelled
+    }
+
+    /// Stops request `id`: its running and later runs fail at once. A request
+    /// not begun yet is stopped when it begins; one that has finished, or any
+    /// other request, is not affected.
+    pub fn cancel(&self, id: u64) {
+        let mut s = self.state();
+        if s.running == Some(id) {
+            s.stopped = true;
+            let _ = self.0.run.terminate();
+        } else if s.running.is_none_or(|r| id > r) && !s.early.contains(&id) {
+            if s.early.len() >= 64 {
+                s.early.remove(0);
+            }
+            s.early.push(id);
+        }
+    }
+
+    /// Whether the request begun last was cancelled (so its failure is a stop,
+    /// not an error).
+    pub fn is_stopped(&self) -> bool {
+        self.state().stopped
+    }
+
+    fn run_options(&self) -> &RunOptions {
+        &self.0.run
+    }
 }
 
 /// One utterance being synthesized chunk by chunk ([`Voice::stream`]).
@@ -152,7 +234,12 @@ impl Voice {
                 (Model::Whole(session), multi, device)
             }
         };
-        Ok(Self { model, config, multi_speaker, device, frame_cost: None, peaks: Default::default() })
+        Ok(Self { model, config, multi_speaker, device, frame_cost: None, peaks: Default::default(), stop: Stopper::new()? })
+    }
+
+    /// Stops this voice's runs from another thread (see [`Stopper`]).
+    pub fn stopper(&self) -> Stopper {
+        self.stop.clone()
     }
 
     /// Where the voice runs: `"cpu"`, or the accelerator (`"cuda"`, …).
@@ -294,15 +381,16 @@ impl Voice {
         let (ids, scales, sid) = self.inputs(phonemes, opts);
         let n = ids.len();
         let multi = self.multi_speaker;
+        let stop = self.stop.clone();
         let Model::Whole(session) = &mut self.model else { unreachable!("run_whole on a split voice") };
         let input = Tensor::from_array(([1usize, n], ids)).map_err(inf)?;
         let lengths = Tensor::from_array(([1usize], vec![n as i64])).map_err(inf)?;
         let scales = Tensor::from_array(([3usize], scales)).map_err(inf)?;
         let outputs = if multi {
             let sid = Tensor::from_array(([1usize], vec![sid])).map_err(inf)?;
-            run(session, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales, "sid" => sid]).map_err(inf)?
+            run(session, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales, "sid" => sid], &stop).map_err(inf)?
         } else {
-            run(session, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales]).map_err(inf)?
+            run(session, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales], &stop).map_err(inf)?
         };
         let (_, audio) = outputs[0].try_extract_tensor::<f32>().map_err(inf)?;
         Ok(audio.to_vec())
@@ -314,15 +402,16 @@ impl Voice {
         let (ids, scales, sid) = self.inputs(phonemes, opts);
         let n = ids.len();
         let multi = self.multi_speaker;
+        let stop = self.stop.clone();
         let Model::Split { encoder, .. } = &mut self.model else { unreachable!("encode on a one-file voice") };
         let input = Tensor::from_array(([1usize, n], ids)).map_err(inf)?;
         let lengths = Tensor::from_array(([1usize], vec![n as i64])).map_err(inf)?;
         let scales = Tensor::from_array(([3usize], scales)).map_err(inf)?;
         let outputs = if multi {
             let sid = Tensor::from_array(([1usize], vec![sid])).map_err(inf)?;
-            run(encoder, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales, "sid" => sid]).map_err(inf)?
+            run(encoder, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales, "sid" => sid], &stop).map_err(inf)?
         } else {
-            run(encoder, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales]).map_err(inf)?
+            run(encoder, ort::inputs!["input" => input, "input_lengths" => lengths, "scales" => scales], &stop).map_err(inf)?
         };
         let (shape, z) = outputs["z"].try_extract_tensor::<f32>().map_err(inf)?;
         let (_, g) = outputs["g"].try_extract_tensor::<f32>().map_err(inf)?;
@@ -346,12 +435,13 @@ impl Voice {
         for c in 0..channels {
             part.extend_from_slice(&z[c * frames + lo..c * frames + hi]);
         }
+        let stop = self.stop.clone();
         let Model::Split { decoder, .. } = &mut self.model else { unreachable!("decode on a one-file voice") };
         let zt = Tensor::from_array(([1usize, channels, n], part)).map_err(inf)?;
         let gt = Tensor::from_array(([1usize, g.len(), 1usize], g.to_vec())).map_err(inf)?;
         let t0 = std::time::Instant::now();
         let audio = {
-            let outputs = run(decoder, ort::inputs!["z" => zt, "g" => gt]).map_err(inf)?;
+            let outputs = run(decoder, ort::inputs!["z" => zt, "g" => gt], &stop).map_err(inf)?;
             let (_, audio) = outputs[0].try_extract_tensor::<f32>().map_err(inf)?;
             let (a, b) = ((from - lo) * HOP, ((to - lo) * HOP).min(audio.len()));
             audio.get(a..b).unwrap_or(&[]).to_vec()
@@ -397,19 +487,41 @@ fn resolve(path: &Path) -> Result<PathBuf, BackendError> {
     }
 }
 
+/// Every run of a voice goes through its own run options: the arena setting of
+/// [`crate::backend::fastconformer::run_options`], and terminable by [`Stopper`].
 fn run<'s, const N: usize>(
     session: &'s mut ort::session::Session,
     inputs: impl Into<ort::session::SessionInputs<'s, 's, N>>,
+    stop: &'s Stopper,
 ) -> ort::Result<ort::session::SessionOutputs<'s>> {
-    match crate::backend::fastconformer::run_options() {
-        Some(o) => session.run_with_options(inputs, o),
-        None => session.run(inputs),
-    }
+    session.run_with_options(inputs, stop.run_options())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_reaches_only_the_request_it_names() {
+        crate::backend::fastconformer::ensure_runtime().unwrap();
+        let s = Stopper::new().unwrap();
+        assert!(s.begin(1));
+        s.cancel(1);
+        assert!(s.is_stopped());
+        // A late stop of 1 does not carry over to 2.
+        assert!(s.begin(2));
+        assert!(!s.is_stopped());
+        s.cancel(1);
+        assert!(!s.is_stopped());
+        // A request stopped while it waits is stopped when it begins.
+        s.cancel(4);
+        assert!(s.begin(3));
+        assert!(!s.is_stopped());
+        assert!(!s.begin(4));
+        assert!(s.is_stopped());
+        assert!(s.begin(5));
+        assert!(!s.is_stopped());
+    }
 
     /// Plays `plan` at `ratio` and returns (playback start, largest wait for audio), in frames.
     fn play(plan: &[usize], ratio: f32) -> (f32, f32) {

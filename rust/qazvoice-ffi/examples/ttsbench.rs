@@ -31,7 +31,7 @@ fn main() {
     for item in plan.as_array().unwrap() {
         let piece = CString::new(item["piece"].as_str().unwrap()).unwrap();
         let mut n = 0usize;
-        let p = unsafe { qv_tts_synthesize(h, piece.as_ptr(), 0, 1.0, &mut n, &mut err) };
+        let p = unsafe { qv_tts_synthesize(h, piece.as_ptr(), 0, 1.0, 0, &mut n, &mut err) };
         first.get_or_insert(t1.elapsed());
         samples += n;
         unsafe { qv_pcm_free(p, n) };

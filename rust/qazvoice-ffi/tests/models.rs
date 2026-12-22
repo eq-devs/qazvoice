@@ -39,7 +39,7 @@ fn tts_then_stt_round_trip() {
             let piece = CString::new(item["piece"].as_str().unwrap()).unwrap();
             let mut n = 0usize;
             let mut err: *mut c_char = std::ptr::null_mut();
-            let p = qv_tts_synthesize(tts, piece.as_ptr(), 0, 1.0, &mut n, &mut err);
+            let p = qv_tts_synthesize(tts, piece.as_ptr(), 0, 1.0, 0, &mut n, &mut err);
             assert!(!p.is_null(), "{}", s(err));
             pcm.extend_from_slice(std::slice::from_raw_parts(p, n));
             qv_pcm_free(p, n);

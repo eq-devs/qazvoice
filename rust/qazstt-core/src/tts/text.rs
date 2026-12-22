@@ -417,6 +417,30 @@ fn starts_ordinal_context(word: &str) -> bool {
     w.starts_with("жыл") || w.starts_with("ғасыр") || MONTHS.iter().any(|m| w.starts_with(m))
 }
 
+/// The number at token `i` with its thousands groups ("1 000 000") joined, and
+/// the index of the token after it.
+fn grouped(toks: &[Tok], spaced: &[bool], i: usize) -> (String, usize) {
+    let Some(Tok::Num(first)) = toks.get(i) else { return (String::new(), i) };
+    let mut whole = first.clone();
+    let mut j = i + 1;
+    if first.len() <= 3 {
+        while let Some(Tok::Num(g)) = toks.get(j) {
+            if g.len() != 3 || whole.len() > 12 || !spaced[j] {
+                break;
+            }
+            whole.push_str(g);
+            j += 1;
+        }
+    }
+    (whole, j)
+}
+
+/// `whole,fraction` with up to three decimal digits: 3,5 → "үш бүтін оннан бес".
+fn decimal(whole: &str, fraction: &str) -> String {
+    let denom = ["оннан", "жүзден", "мыңнан"][fraction.len() - 1];
+    format!("{} бүтін {denom} {}", number_words(whole), number_words(fraction.trim_start_matches('0').max("0")))
+}
+
 /// Written text → lowercase speakable text (only Cyrillic words and punctuation).
 pub fn normalize(text: &str) -> String {
     let (toks, spaced) = tokenize(text);
@@ -464,27 +488,12 @@ pub fn normalize(text: &str) -> String {
                 // decimals: 3,5 / 3.5
                 if let (Some(Tok::Punct(',' | '.')), Some(Tok::Num(f))) = (next, next2) {
                     if f.len() <= 3 && glued(i + 1) && glued(i + 2) {
-                        let denom = ["оннан", "жүзден", "мыңнан"][f.len() - 1];
-                        out.push(format!("{} бүтін {denom} {}", number_words(&d), number_words(f.trim_start_matches('0').max("0"))));
+                        out.push(decimal(&d, f));
                         i += 3;
                         continue;
                     }
                 }
-                // thousands written with spaces: 1 000 000
-                let mut whole = d.clone();
-                let mut j = i + 1;
-                while let Some(Tok::Num(g)) = toks.get(j) {
-                    if g.len() == 3 && whole.len() <= 12 && spaced[j] {
-                        whole.push_str(g);
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if whole.len() > d.len() && d.len() > 3 {
-                    whole = d.clone();
-                    j = i + 1;
-                }
+                let (whole, j) = grouped(&toks, &spaced, i);
                 // 25-ке, 2024-ші
                 if let (Some(Tok::Punct('-')), Some(Tok::Word(suf))) = (toks.get(j), toks.get(j + 1)) {
                     let suf_l = suf.to_lowercase();
@@ -573,11 +582,26 @@ pub fn normalize(text: &str) -> String {
                 if let Some(a) = abbreviation(s) {
                     // Currency before the number: "$100" → "жүз доллар".
                     if matches!(s.as_str(), "$" | "€" | "₽" | "₸") && matches!(toks.get(i + 1), Some(Tok::Num(_))) {
-                        if let Some(Tok::Num(d)) = toks.get(i + 1) {
-                            out.push(format!("{} {a}", number_words(d)));
-                            i += 2;
-                            continue;
+                        // "$1 000", "$3,5", "$5 млн": the currency goes after the whole amount.
+                        let (whole, mut j) = grouped(&toks, &spaced, i + 1);
+                        let mut words = number_words(&whole);
+                        if let (Some(Tok::Punct(',' | '.')), Some(Tok::Num(f))) = (toks.get(j), toks.get(j + 1)) {
+                            if f.len() <= 3 && glued(j) && glued(j + 1) {
+                                words = decimal(&whole, f);
+                                j += 2;
+                            }
                         }
+                        out.push(words);
+                        if let Some(Tok::Word(w)) = toks.get(j) {
+                            let scale = abbreviation(w).unwrap_or(w);
+                            if SCALES[1..].contains(&scale) {
+                                out.push(scale.into());
+                                j += 1;
+                            }
+                        }
+                        out.push(a.into());
+                        i = j;
+                        continue;
                     }
                     out.push(a.into());
                 }
@@ -748,6 +772,10 @@ mod tests {
         assert_eq!(n("5 км жол"), "бес километр жол");
         assert_eq!(n("1 000 000 теңге"), "бір миллион теңге");
         assert_eq!(n("$100"), "жүз доллар");
+        assert_eq!(n("$1 000 000 бөлді"), "бір миллион доллар бөлді");
+        assert_eq!(n("$3,5"), "үш бүтін оннан бес доллар");
+        assert_eq!(n("$5 млн бөлді"), "бес миллион доллар бөлді");
+        assert_eq!(n("$5. Содан"), "бес доллар. содан");
         assert_eq!(n("1, 2, 3"), "бір, екі, үш");
         assert_eq!(n("Ол – мұғалім"), "ол; мұғалім");
         assert_eq!(n("әр-түрлі"), "әр-түрлі");

@@ -19,13 +19,16 @@ typedef QvNewPathFn = Pointer<Void> Function(
 typedef QvNewCfgFn = Pointer<Void> Function(
     Pointer<Utf8>, Pointer<Pointer<Utf8>>);
 typedef _SynthN = Pointer<Int16> Function(Pointer<Void>, Pointer<Utf8>, Uint32,
-    Float, Pointer<Size>, Pointer<Pointer<Utf8>>);
+    Float, Uint64, Pointer<Size>, Pointer<Pointer<Utf8>>);
 typedef QvSynthFn = Pointer<Int16> Function(Pointer<Void>, Pointer<Utf8>, int,
-    double, Pointer<Size>, Pointer<Pointer<Utf8>>);
+    double, int, Pointer<Size>, Pointer<Pointer<Utf8>>);
 typedef _StreamBeginN = Pointer<Void> Function(Pointer<Void>, Pointer<Utf8>,
-    Uint32, Float, Float, Pointer<Pointer<Utf8>>);
+    Uint32, Float, Float, Uint64, Pointer<Pointer<Utf8>>);
 typedef QvStreamBeginFn = Pointer<Void> Function(Pointer<Void>, Pointer<Utf8>,
-    int, double, double, Pointer<Pointer<Utf8>>);
+    int, double, double, int, Pointer<Pointer<Utf8>>);
+typedef QvPtrPtrFn = Pointer<Void> Function(Pointer<Void>);
+typedef _CancelN = Void Function(Pointer<Void>, Uint64);
+typedef QvCancelFn = void Function(Pointer<Void>, int);
 typedef QvStreamNextFn = Pointer<Int16> Function(Pointer<Void>, Pointer<Void>,
     Pointer<Size>, Pointer<Int32>, Pointer<Pointer<Utf8>>);
 typedef _FeedI16N = Pointer<Utf8> Function(
@@ -64,6 +67,11 @@ class QvLib {
         ttsStreamFree =
             l.lookupFunction<_VoidPtrN, QvVoidPtrFn>('qv_tts_stream_free'),
         ttsFree = l.lookupFunction<_VoidPtrN, QvVoidPtrFn>('qv_tts_free'),
+        ttsCanceller =
+            l.lookupFunction<QvPtrPtrFn, QvPtrPtrFn>('qv_tts_canceller'),
+        ttsCancel = l.lookupFunction<_CancelN, QvCancelFn>('qv_tts_cancel'),
+        ttsCancellerFree =
+            l.lookupFunction<_VoidPtrN, QvVoidPtrFn>('qv_tts_canceller_free'),
         sttNew = l.lookupFunction<QvNewCfgFn, QvNewCfgFn>('qv_stt_new'),
         sttFeedI16 =
             l.lookupFunction<_FeedI16N, QvFeedI16Fn>('qv_stt_feed_i16'),
@@ -108,6 +116,13 @@ class QvLib {
   final QvStreamNextFn ttsStreamNext;
   final QvVoidPtrFn ttsStreamFree;
   final QvVoidPtrFn ttsFree;
+
+  /// A canceller for a voice handle; it outlives the handle and is freed with
+  /// [ttsCancellerFree]. [ttsCancel] through it stops one request, from any
+  /// isolate, while the worker isolate is inside a synthesis call.
+  final QvPtrPtrFn ttsCanceller;
+  final QvCancelFn ttsCancel;
+  final QvVoidPtrFn ttsCancellerFree;
   final QvNewCfgFn sttNew;
   final QvFeedI16Fn sttFeedI16;
   final QvFeedF32Fn sttFeedF32;

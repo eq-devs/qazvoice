@@ -45,6 +45,20 @@ abstract class TtsStreamBackend {
       {double nextRatio = 0});
 }
 
+/// A [TtsBackend] whose synthesis can be stopped while it runs, mid-sentence.
+/// Internal: [QazTts] uses it when the backend offers it.
+abstract class TtsCancellableBackend {
+  /// As [TtsBackend.synth]; [cancelToken] stops it (it then throws
+  /// [QazCancelled]).
+  Future<Int16List> synthCancellable(
+      String piece, int speaker, double speed, QazCancelToken cancelToken);
+
+  /// As [TtsStreamBackend.synthStream]; [cancelToken] stops it, and the stream
+  /// then closes without an error.
+  Stream<TtsPart> synthStreamCancellable(String piece, int speaker,
+      double speed, double nextRatio, QazCancelToken cancelToken);
+}
+
 /// One recognized piece as returned by the engine.
 class RawResult {
   const RawResult(this.text, this.startMs, this.endMs);
@@ -165,13 +179,16 @@ abstract class _WorkerBackend {
 }
 
 class NativeTtsBackend extends _WorkerBackend
-    implements TtsBackend, TtsStreamBackend {
+    implements TtsBackend, TtsStreamBackend, TtsCancellableBackend {
   NativeTtsBackend() : super('tts');
 
   @override
   Future<TtsInfo> load(String voicePath, int threads) async {
+    final w = await worker;
     final r =
-        await call('load', {'path': voicePath, 'threads': threads}) as Map;
+        await w.call('load', {'path': voicePath, 'threads': threads}) as Map;
+    final canceller = r['canceller'];
+    if (canceller is int && canceller != 0) w.adoptCanceller(canceller);
     _loaded = true;
     return TtsInfo((r['sample_rate'] as num).toInt(),
         [for (final s in r['speakers'] as List) '$s'],
@@ -180,8 +197,17 @@ class NativeTtsBackend extends _WorkerBackend
 
   @override
   Stream<TtsPart> synthStream(String piece, int speaker, double speed,
-      {double nextRatio = 0}) {
+          {double nextRatio = 0}) =>
+      synthStreamCancellable(
+          piece, speaker, speed, nextRatio, QazCancelToken());
+
+  @override
+  Stream<TtsPart> synthStreamCancellable(String piece, int speaker,
+      double speed, double nextRatio, QazCancelToken cancelToken) {
+    // Its own token: the controller cancels it when the stream ends, which
+    // must not reach other requests that share [cancelToken].
     final token = QazCancelToken();
+    cancelToken.addListener(token.cancel);
     final c = StreamController<TtsPart>(onCancel: token.cancel);
     final args = {
       'piece': piece,
@@ -201,7 +227,7 @@ class NativeTtsBackend extends _WorkerBackend
       if (c.isClosed) return;
       if (!token.isCancelled) c.addError(e, st);
       c.close();
-    });
+    }).whenComplete(() => cancelToken.removeListener(token.cancel));
     return c.stream;
   }
 
@@ -220,9 +246,18 @@ class NativeTtsBackend extends _WorkerBackend
   }
 
   @override
-  Future<Int16List> synth(String piece, int speaker, double speed) async {
-    final r = await call(
-        'synth', {'piece': piece, 'speaker': speaker, 'speed': speed});
+  Future<Int16List> synth(String piece, int speaker, double speed) =>
+      _synth(piece, speaker, speed, null);
+
+  @override
+  Future<Int16List> synthCancellable(String piece, int speaker, double speed,
+          QazCancelToken cancelToken) =>
+      _synth(piece, speaker, speed, cancelToken);
+
+  Future<Int16List> _synth(
+      String piece, int speaker, double speed, QazCancelToken? token) async {
+    final r = await call('synth',
+        {'piece': piece, 'speaker': speaker, 'speed': speed}, null, token);
     if (r == null) return Int16List(0);
     return (r as TransferableTypedData).materialize().asInt16List();
   }

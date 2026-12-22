@@ -705,15 +705,21 @@ pub mod fastconformer {
         unsafe impl Send for Opts {}
         unsafe impl Sync for Opts {}
         static OPTS: OnceLock<Opts> = OnceLock::new();
-        OPTS.get_or_init(|| {
-            Opts((!std::env::var("QAZSTT_ARENA_SHRINK").is_ok_and(|v| v == "0")).then(|| {
-                let mut o = ort::session::RunOptions::new().expect("run options");
-                o.set("memory.enable_memory_arena_shrinkage", "cpu:0").expect("arena shrinkage option");
-                o
-            }))
-        })
-        .0
-        .as_ref()
+        OPTS.get_or_init(|| Opts(arena_shrink().then(|| new_run_options().expect("run options")))).0.as_ref()
+    }
+
+    /// Run options with the settings of [`run_options`] for one owner, which can
+    /// then terminate its own runs without touching other sessions.
+    pub(crate) fn new_run_options() -> ort::Result<ort::session::RunOptions> {
+        let mut o = ort::session::RunOptions::new()?;
+        if arena_shrink() {
+            o.set("memory.enable_memory_arena_shrinkage", "cpu:0")?;
+        }
+        Ok(o)
+    }
+
+    fn arena_shrink() -> bool {
+        !std::env::var("QAZSTT_ARENA_SHRINK").is_ok_and(|v| v == "0")
     }
 
     fn shared_weights(path: &Path) -> Option<ort::session::builder::PrepackedWeights> {

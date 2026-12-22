@@ -51,7 +51,7 @@ fn main() {
             spoken.push(' ');
             let piece = CString::new(item["piece"].as_str().unwrap()).unwrap();
             let mut len = 0usize;
-            let p = unsafe { qv_tts_synthesize(tts, piece.as_ptr(), 0, 1.0, &mut len, &mut err) };
+            let p = unsafe { qv_tts_synthesize(tts, piece.as_ptr(), 0, 1.0, 0, &mut len, &mut err) };
             if !p.is_null() {
                 pcm.extend_from_slice(unsafe { std::slice::from_raw_parts(p, len) });
                 unsafe { qv_pcm_free(p, len) };

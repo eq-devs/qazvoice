@@ -31,7 +31,7 @@ fn main() {
     let warm = CString::new("сәлем.").unwrap();
     let mut n = 0usize;
     let t = Instant::now();
-    let p = unsafe { qv_tts_synthesize(h, warm.as_ptr(), 0, 1.0, &mut n, &mut err) };
+    let p = unsafe { qv_tts_synthesize(h, warm.as_ptr(), 0, 1.0, 0, &mut n, &mut err) };
     unsafe { qv_pcm_free(p, n) };
     println!("warm-up {:.2}s", t.elapsed().as_secs_f64());
     let plan: Value = serde_json::from_str(&s(unsafe { qv_tts_plan(CString::new(text).unwrap().as_ptr()) })).unwrap();
@@ -40,14 +40,14 @@ fn main() {
         for (i, piece) in pieces.iter().enumerate() {
             let c = CString::new(piece.as_str()).unwrap();
             let t = Instant::now();
-            let p = unsafe { qv_tts_synthesize(h, c.as_ptr(), speaker, 1.0, &mut n, &mut err) };
+            let p = unsafe { qv_tts_synthesize(h, c.as_ptr(), speaker, 1.0, 0, &mut n, &mut err) };
             let whole = t.elapsed().as_secs_f64() * slow;
             let whole_peak = unsafe { std::slice::from_raw_parts(p, n) }.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
             let whole_len = n;
             unsafe { qv_pcm_free(p, n) };
             let next_ratio = pieces.get(i + 1).map_or(0.0, |nx| nx.chars().count() as f32 / piece.chars().count() as f32);
             let t = Instant::now();
-            let st = unsafe { qv_tts_stream_begin(h, c.as_ptr(), speaker, 1.0, next_ratio, &mut err) };
+            let st = unsafe { qv_tts_stream_begin(h, c.as_ptr(), speaker, 1.0, next_ratio, 0, &mut err) };
             assert!(!st.is_null());
             let (mut first, mut heard, mut starved, mut chunks, mut peak, mut total) = (0.0f64, 0.0f64, 0.0f64, Vec::new(), 0u16, 0usize);
             loop {

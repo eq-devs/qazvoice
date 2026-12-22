@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qazvoice/qazvoice.dart';
 import 'package:qazvoice/src/audio.dart';
+import 'package:qazvoice/src/backends.dart' show TtsCancellableBackend;
 
 Future<T> waitFor<T>(Stream<T> s, bool Function(T) test,
         {Duration timeout = const Duration(seconds: 5)}) =>
@@ -46,7 +47,7 @@ void main() {
       expect(m.downloadSize, greaterThan(100 << 20));
       expect(() => QazVoice.model('nope'), throwsArgumentError);
       expect(QazVoice.attributions.first.text, isNotEmpty);
-      expect(QazVoice.version, '0.0.5');
+      expect(QazVoice.version, '0.0.6');
     });
 
     test('download goes through progress to installed', () async {
@@ -188,6 +189,41 @@ void main() {
     await off.synthesizeAll('Сәлем.');
     expect(calls - before, 2);
     await off.close();
+  });
+
+  test('stop reaches the synthesis running in the engine; nothing partial is cached',
+      () async {
+    final backend = _StoppableTts();
+    platform = MockQazPlatform(installed: {'tts-kk': 1});
+    QazVoice.useMock(platform: platform, tts: () => backend);
+    await QazVoice.init(fetchCatalog: false);
+    final tts = await QazTts.open();
+    await tts.preload();
+    const text = 'Бірінші ұзын сөйлем. Екінші ұзын сөйлем.';
+    final speech = tts.speak(text);
+    // The first piece is streaming and the second is synthesizing behind it.
+    await until(() => backend.running == 2);
+    final sw = Stopwatch()..start();
+    await tts.stop();
+    await speech.timeout(const Duration(seconds: 1));
+    // Both runs were told to stop, so stop() did not wait for them.
+    expect(backend.stopped, 2);
+    expect(sw.elapsedMilliseconds, lessThan(500));
+    expect(tts.isSpeaking, isFalse);
+    // Nothing of the stopped pieces was cached: they are synthesized again.
+    final calls = backend.calls;
+    backend.slow = false;
+    final all = await tts.synthesizeAll(text);
+    expect(all, isNotEmpty);
+    expect(backend.calls, calls + 2);
+    // A stopped synthesize stream stops its look-ahead too.
+    backend.slow = true;
+    final sub = tts.synthesize('Үшінші сөйлем. Төртінші сөйлем.').listen(null);
+    await until(() => backend.running == 1);
+    await sub.cancel();
+    await until(() => backend.running == 0);
+    expect(backend.stopped, 3);
+    await tts.close();
   });
 
   test('high-accuracy recognizer is selected by model id', () async {
@@ -431,5 +467,48 @@ class _CountingTts extends MockTtsBackend {
   Future<Int16List> synth(String piece, int speaker, double speed) {
     onSynth();
     return super.synth(piece, speaker, speed);
+  }
+}
+
+/// A voice whose synthesis runs until it is stopped (while [slow]), as a long
+/// sentence does in the engine.
+class _StoppableTts extends MockTtsBackend implements TtsCancellableBackend {
+  bool slow = true;
+  int running = 0, stopped = 0, calls = 0;
+
+  Future<void> _run(QazCancelToken token) async {
+    if (!slow) return;
+    running++;
+    final done = Completer<void>();
+    token.addListener(() {
+      if (!done.isCompleted) done.complete();
+    });
+    await done.future.timeout(const Duration(seconds: 10));
+    running--;
+    stopped++;
+    throw const QazCancelled();
+  }
+
+  @override
+  Future<Int16List> synthCancellable(String piece, int speaker, double speed,
+      QazCancelToken cancelToken) async {
+    calls++;
+    await _run(cancelToken);
+    return synth(piece, speaker, speed);
+  }
+
+  @override
+  Stream<TtsPart> synthStreamCancellable(String piece, int speaker,
+      double speed, double nextRatio, QazCancelToken cancelToken) async* {
+    calls++;
+    final pcm = await synth(piece, speaker, speed);
+    yield TtsPart(Int16List.sublistView(pcm, 0, pcm.length ~/ 4),
+        isLast: false);
+    try {
+      await _run(cancelToken);
+    } on QazCancelled {
+      return;
+    }
+    yield TtsPart(Int16List.sublistView(pcm, pcm.length ~/ 4), isLast: true);
   }
 }
