@@ -169,6 +169,15 @@ pub fn sentence_spans(text: &str) -> Vec<Span> {
     cuts.push(text.len());
     let mut spans = Vec::new();
     let mut start = 0;
+    // The UTF-16 length of the text before byte `at`, carried from span to
+    // span: counting each one from the start of the text takes the square of
+    // its length.
+    let (mut at, mut at_u16) = (0, 0);
+    let mut u16_at = |byte: usize| {
+        at_u16 += u16_len(&text[at..byte]);
+        at = byte;
+        at_u16
+    };
     for cut in cuts {
         if cut <= start {
             continue;
@@ -178,7 +187,8 @@ pub fn sentence_spans(text: &str) -> Vec<Span> {
         let trail = piece.len() - piece.trim_end().len();
         let (bs, be) = (start + lead, cut - trail);
         if be > bs {
-            spans.push(Span { byte_start: bs, byte_end: be, u16_start: u16_len(&text[..bs]), u16_end: u16_len(&text[..be]) });
+            let u16_start = u16_at(bs);
+            spans.push(Span { byte_start: bs, byte_end: be, u16_start, u16_end: u16_at(be) });
         }
         start = cut;
     }
@@ -266,6 +276,23 @@ mod tests {
     fn paragraphs_split() {
         let s = sentence_spans("Тақырып\n\nМәтін");
         assert_eq!(s.len(), 2);
+    }
+
+    /// The offset of every sentence was counted from the start of the text:
+    /// a million letters took 45 s to plan.
+    #[test]
+    fn planning_time_grows_with_the_text_not_with_its_square() {
+        let prose = |letters: usize| -> String { "Бүгін ауа райы жақсы. Біз саябаққа барамыз, достар! ".chars().cycle().take(letters).collect() };
+        let time = |text: &str| {
+            let run = || {
+                let t = std::time::Instant::now();
+                assert!(tts_plan(text).len() > 100);
+                t.elapsed()
+            };
+            run().min(run()).min(run())
+        };
+        let (short, long) = (time(&prose(40_000)), time(&prose(320_000)));
+        assert!(long < short * 24, "8 times the text took {:.0} times as long", long.as_secs_f64() / short.as_secs_f64());
     }
 
     #[test]
