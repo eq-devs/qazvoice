@@ -59,7 +59,9 @@ impl MelExtractor {
             .collect();
 
         let bands = slaney_mel_filterbank()
-            .chunks_exact(N_BINS)
+            .as_chunks::<N_BINS>()
+            .0
+            .iter()
             .map(|row| {
                 let first = row.iter().position(|&w| w != 0.0).unwrap_or(0);
                 let end = row.iter().rposition(|&w| w != 0.0).map_or(first, |last| last + 1);

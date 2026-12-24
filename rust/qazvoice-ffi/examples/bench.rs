@@ -356,7 +356,7 @@ fn read_wav(path: &str) -> (Vec<i16>, u32, u16) {
             }
             b"data" => {
                 let (rate, channels) = format.unwrap_or_else(|| panic!("{path}: no format"));
-                return (b[body..end].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect(), rate, channels);
+                return (b[body..end].as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s)).collect(), rate, channels);
             }
             _ => {}
         }

@@ -216,11 +216,11 @@ impl Segmenter {
             frame.clear();
             self.frame_buf = frame;
         }
-        let mut whole = samples.chunks_exact(FRAME_LEN);
-        for frame in &mut whole {
+        let (whole, rest) = samples.as_chunks::<FRAME_LEN>();
+        for frame in whole {
             self.process_frame(frame);
         }
-        self.frame_buf.extend_from_slice(whole.remainder());
+        self.frame_buf.extend_from_slice(rest);
     }
 
     fn process_frame(&mut self, frame: &[f32]) {

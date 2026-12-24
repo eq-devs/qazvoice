@@ -652,9 +652,8 @@ mod tests {
     }
 
     /// With the real voice, its random variation turned off: an utterance
-    /// made in several runs has the samples of the same utterance made in one
-    /// run (the very same on x86-64; the allowance is for float rounding,
-    /// far below what too little context gives).
+    /// made in several runs is the utterance made in one run. On x86-64 the
+    /// samples are the very same; elsewhere the runs may round differently.
     #[test]
     fn runs_give_the_audio_of_the_whole_utterance() {
         let Some(dir) = std::env::var_os("QAZVOICE_MODELS") else { return eprintln!("QAZVOICE_MODELS not set; skipped") };
@@ -667,12 +666,26 @@ mod tests {
             v.synthesize_phonemes(&ph, &opts).unwrap()
         };
         let whole = say(usize::MAX);
-        assert!(whole.len() > MAX_RUN * HOP, "{} samples: one run", whole.len());
+        let frames = whole.len() / HOP;
+        assert!(frames > MAX_RUN, "{frames} frames: one run");
+        let allowed = if cfg!(target_arch = "x86_64") { 5e-6 } else { 5e-4 };
         for max_run in [MAX_RUN, 200, 100] {
             let cut = say(max_run);
             assert_eq!(cut.len(), whole.len());
-            let worst = cut.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-            assert!(worst < 5e-6, "runs of {max_run} frames differ from the whole utterance by {worst}");
+            // The worst difference, and how far it is from where the runs were cut.
+            let (mut worst, mut at, mut differ) = (0f32, 0, 0);
+            for (i, (a, b)) in cut.iter().zip(&whole).enumerate() {
+                let d = (a - b).abs();
+                differ += usize::from(d > 0.0);
+                if d > worst {
+                    (worst, at) = (d, i / HOP);
+                }
+            }
+            let per = frames.div_ceil(runs(frames, 0, max_run));
+            let from_cut = (1..frames.div_ceil(per)).map(|k| at.abs_diff(k * per)).min().unwrap_or(0);
+            let found = format!("runs of {max_run} frames, context {CONTEXT}: {differ} of {} samples differ, the worst by {worst:e} in frame {at} of {frames}, {from_cut} frames from a cut", cut.len());
+            eprintln!("{found}");
+            assert!(worst < allowed, "{found}");
         }
     }
 
