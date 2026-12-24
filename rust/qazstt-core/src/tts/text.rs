@@ -613,6 +613,12 @@ pub fn normalize(text: &str) -> String {
     out.join(" ")
 }
 
+/// Letters in one piece of speech: a longer sentence is cut at its next comma,
+/// and wherever a word ends once it is half as long again (see [`sentences`]).
+/// The voice takes a piece whole, so this bounds its memory and the wait for
+/// the first sound; [`super::voice::MAX_PHONEMES`] is the voice's own limit.
+pub const PIECE_CHARS: usize = 200;
+
 /// Split normalized text into sentences at `.` `!` `?`, then cut sentences longer
 /// than `max_chars` at commas (or spaces) so one synthesis call stays short.
 pub fn sentences(normalized: &str, max_chars: usize) -> Vec<String> {
@@ -711,7 +717,7 @@ pub fn phonemize(sentence: &str) -> String {
 
 /// Whole front end: written text → one phoneme string per sentence.
 pub fn text_to_phonemes(text: &str) -> Vec<String> {
-    sentences(&normalize(text), 200).iter().map(|s| phonemize(s)).filter(|p| !p.is_empty()).collect()
+    sentences(&normalize(text), PIECE_CHARS).iter().map(|s| phonemize(s)).filter(|p| !p.is_empty()).collect()
 }
 
 #[cfg(test)]

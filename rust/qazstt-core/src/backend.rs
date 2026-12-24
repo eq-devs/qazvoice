@@ -29,6 +29,8 @@ pub enum BackendError {
     ModelLoad(String),
     Inference(String),
     NotAvailable(&'static str),
+    /// The input is outside what the model takes; nothing was run.
+    Input(String),
 }
 
 impl fmt::Display for BackendError {
@@ -37,6 +39,7 @@ impl fmt::Display for BackendError {
             BackendError::ModelLoad(s) => write!(f, "model load failed: {s}"),
             BackendError::Inference(s) => write!(f, "inference failed: {s}"),
             BackendError::NotAvailable(s) => write!(f, "backend not available: {s}"),
+            BackendError::Input(s) => write!(f, "input refused: {s}"),
         }
     }
 }

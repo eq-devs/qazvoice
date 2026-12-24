@@ -49,6 +49,20 @@ fn run_overlap(frames: usize) -> f32 {
     (2 * CONTEXT * (frames.div_ceil(MAX_RUN).max(1) - 1)) as f32
 }
 
+/// Most phonemes in one piece. The text half of the network grows faster than
+/// the piece (3,000 letters in one call took 4 GB); the longest piece that
+/// [`text::sentences`] cuts at [`text::PIECE_CHARS`] has about 600.
+pub const MAX_PHONEMES: usize = 1_000;
+
+/// Whether the voice takes this piece: at most [`MAX_PHONEMES`] phonemes.
+fn check_piece(phonemes: &str) -> Result<(), BackendError> {
+    let n = phonemes.chars().count();
+    if n > MAX_PHONEMES {
+        return Err(BackendError::Input(format!("a piece of {n} phonemes; the voice takes {MAX_PHONEMES} (cut the text into pieces first)")));
+    }
+    Ok(())
+}
+
 pub struct Voice {
     model: Model,
     config: VoiceConfig,
@@ -314,6 +328,7 @@ impl Voice {
 
     /// One sentence of Piper phonemes → audio in [-1, 1].
     pub fn synthesize_phonemes(&mut self, phonemes: &str, opts: &SynthOptions) -> Result<Vec<f32>, BackendError> {
+        check_piece(phonemes)?;
         let audio = match &self.model {
             Model::Whole(_) => self.run_whole(phonemes, opts)?,
             Model::Split { .. } => {
@@ -337,6 +352,7 @@ impl Voice {
     /// The text half of the network runs here; a one-file voice runs entirely
     /// here and yields a single chunk.
     pub fn stream(&mut self, phonemes: &str, opts: &SynthOptions, next_ratio: f32) -> Result<PieceStream, BackendError> {
+        check_piece(phonemes)?;
         if !self.can_stream() {
             let audio = self.synthesize_phonemes(phonemes, opts)?;
             return Ok(PieceStream { z: Vec::new(), channels: 0, frames: 0, g: Vec::new(), plan: Vec::new(), next_chunk: 0, done_frames: 0, whole: Some(audio), speaker: 0, peak: 0.0, heard: 0.0 });
@@ -580,6 +596,21 @@ mod tests {
             done += n;
         }
         (start, starved)
+    }
+
+    #[test]
+    fn a_piece_is_taken_up_to_the_limit_and_the_plan_stays_well_inside_it() {
+        assert!(check_piece(&"ɑ".repeat(MAX_PHONEMES)).is_ok());
+        assert!(matches!(check_piece(&"ɑ".repeat(MAX_PHONEMES + 1)), Err(BackendError::Input(_))));
+
+        // The densest text there is: two phonemes a letter, a stress mark a word.
+        let mut longest = 0;
+        for text in ["я ".repeat(3_000), "я, ".repeat(2_000), "щ".repeat(5_000), "яя ".repeat(2_000), "ющ ящ, ".repeat(1_000)] {
+            for piece in text::sentences(&text::normalize(&text), text::PIECE_CHARS) {
+                longest = longest.max(text::phonemize(&piece).chars().count());
+            }
+        }
+        assert!((400..=MAX_PHONEMES * 2 / 3).contains(&longest), "the longest planned piece has {longest} phonemes");
     }
 
     #[test]

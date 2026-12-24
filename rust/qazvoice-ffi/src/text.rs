@@ -208,7 +208,7 @@ pub fn tts_plan(text: &str) -> Vec<PlanItem> {
     for sp in sentence_spans(text) {
         let sentence = &text[sp.byte_start..sp.byte_end];
         let norm = ttext::normalize(sentence);
-        let pieces = if plan.is_empty() { ttext::sentences_fast_start(&norm, 80, 200) } else { ttext::sentences(&norm, 200) };
+        let pieces = if plan.is_empty() { ttext::sentences_fast_start(&norm, 80, ttext::PIECE_CHARS) } else { ttext::sentences(&norm, ttext::PIECE_CHARS) };
         let pieces: Vec<String> = pieces.into_iter().filter(|p| !p.trim().is_empty()).collect();
         let n = pieces.len();
         for (k, piece) in pieces.into_iter().enumerate() {

@@ -79,6 +79,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn backend_kind(e: &qazstt_core::BackendError) -> &'static str {
     match e {
         qazstt_core::BackendError::ModelLoad(_) => "model",
+        qazstt_core::BackendError::Input(_) => "argument",
         _ => "inference",
     }
 }
@@ -330,7 +331,9 @@ pub unsafe extern "C" fn qv_tts_plan(s: *const c_char) -> *mut c_char {
 /// One planned piece → 16-bit mono PCM at the voice's sample rate.
 /// Returns the buffer (free with [`qv_pcm_free`]) and its length in `*out_len`;
 /// null with `*out_len == 0` when there is nothing to say; null with `*err_out`
-/// set on failure (kind `cancelled` when [`qv_tts_cancel`] stopped `request`).
+/// set on failure (kind `cancelled` when [`qv_tts_cancel`] stopped `request`;
+/// kind `argument` for a piece of more than 1,000 phonemes, which
+/// [`qv_tts_plan`] never makes).
 /// `request` numbers the caller's requests, growing; see [`qv_tts_cancel`].
 ///
 /// # Safety

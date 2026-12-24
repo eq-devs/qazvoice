@@ -98,3 +98,37 @@ fn punctuation_model() {
         qv_punct_free(p);
     }
 }
+
+/// The text half of the voice grows faster than the piece it is given: 3,000
+/// letters in one call took 4 GB. The plan cuts text into pieces of at most
+/// 300 letters; a piece that did not come from the plan is refused.
+#[test]
+fn a_piece_longer_than_the_voice_takes_is_refused() {
+    let Some(dir) = models() else { return eprintln!("QAZVOICE_MODELS not set; skipped") };
+    unsafe {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let path = CString::new(dir.join("tts-kk/voice.onnx").to_str().unwrap()).unwrap();
+        let tts = qv_tts_new(path.as_ptr(), 2, &mut err);
+        assert!(!tts.is_null(), "{}", s(err));
+        let long = CString::new("а".repeat(1_200)).unwrap();
+
+        let (mut n, mut err) = (0usize, std::ptr::null_mut());
+        let pcm = qv_tts_synthesize(tts, long.as_ptr(), 0, 1.0, 1, &mut n, &mut err);
+        assert!(pcm.is_null(), "1,200 letters in one piece gave {n} samples");
+        let e: Value = serde_json::from_str(&s(err)).unwrap();
+        assert_eq!(e["kind"], "argument", "{e}");
+
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let stream = qv_tts_stream_begin(tts, long.as_ptr(), 0, 1.0, 0.0, 2, &mut err);
+        assert!(stream.is_null(), "1,200 letters in one piece started a stream");
+        let e: Value = serde_json::from_str(&s(err)).unwrap();
+        assert_eq!(e["kind"], "argument", "{e}");
+
+        // The voice is as usable as before.
+        let (mut n, mut err) = (0usize, std::ptr::null_mut());
+        let pcm = qv_tts_synthesize(tts, CString::new("сәлем").unwrap().as_ptr(), 0, 1.0, 3, &mut n, &mut err);
+        assert!(!pcm.is_null(), "{}", s(err));
+        qv_pcm_free(pcm, n);
+        qv_tts_free(tts);
+    }
+}
