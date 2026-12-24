@@ -1,10 +1,10 @@
-//! Untrusted input must never panic: the server is built with `panic = "abort"`,
-//! so one bad request would take every user's session down with it. These
-//! tests push random and mutated input through every public entry point that
-//! sees request data. A tiny xorshift keeps them dependency-free and repeatable.
+//! Input the app does not control (text to read aloud, audio from files and
+//! microphones) must never panic or hang the engine. These tests push random
+//! and extreme input through the entry points that see it. A tiny xorshift
+//! keeps them dependency-free and repeatable.
 
 use qazstt_core::tts::text;
-use qazstt_core::{audio, Engine, EngineConfig, MockBackend};
+use qazstt_core::{Engine, EngineConfig, EngineError, MockBackend};
 
 struct Rng(u64);
 impl Rng {
@@ -42,7 +42,6 @@ fn text_front_end_never_panics() {
             assert!(piece.chars().count() <= 300, "piece too long: {} chars", piece.chars().count());
             let _ = text::phonemize(piece);
         }
-        let _ = text::text_to_phonemes(&s);
     }
 }
 
@@ -57,75 +56,44 @@ fn huge_numbers_and_long_words_are_bounded() {
     }
 }
 
-fn wav(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.extend_from_slice(b"RIFF");
-    v.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-    v.extend_from_slice(b"WAVEfmt ");
-    v.extend_from_slice(&16u32.to_le_bytes());
-    v.extend_from_slice(&tag.to_le_bytes());
-    v.extend_from_slice(&channels.to_le_bytes());
-    v.extend_from_slice(&rate.to_le_bytes());
-    v.extend_from_slice(&(rate.wrapping_mul((channels as u32).wrapping_mul(bits as u32) / 8)).to_le_bytes());
-    v.extend_from_slice(&(channels.wrapping_mul(bits) / 8).to_le_bytes());
-    v.extend_from_slice(&bits.to_le_bytes());
-    v.extend_from_slice(b"data");
-    v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    v.extend_from_slice(data);
-    v
+fn engine() -> Engine {
+    Engine::with_backend(Box::new(MockBackend { text: "сәлем".into() }), EngineConfig::new("mock"))
 }
 
+/// Samples that are not numbers, or far outside [-1, 1], at odd rates and
+/// channel counts, in pieces of awkward sizes: no panic, and a stream of
+/// such input ends like any other.
 #[test]
-fn wav_decoder_survives_mutation() {
-    let mut r = Rng(42);
-    let good = wav(1, 1, 16_000, 16, &vec![7u8; 3_200]);
-    for _ in 0..20_000 {
-        let mut b = good.clone();
-        for _ in 0..r.below(8) + 1 {
-            let i = r.below(b.len());
-            b[i] = r.next() as u8;
+fn engine_survives_any_samples() {
+    let mut r = Rng(7);
+    let values = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30, 0.5, -0.5, 0.0, f32::MIN_POSITIVE];
+    for (rate, channels) in [(16_000u32, 1u16), (8_000, 1), (44_100, 2), (22_050, 7), (4_000, 8), (384_000, 1), (47_999, 3)] {
+        let mut e = engine();
+        for _ in 0..40 {
+            let n = r.below(rate as usize / 4 * channels as usize);
+            let chunk: Vec<f32> = (0..n).map(|_| values[r.below(values.len())]).collect();
+            e.feed(&chunk, rate, channels).unwrap();
+            e.partial().unwrap();
         }
-        b.truncate(r.below(b.len() + 1).max(r.below(b.len() + 1)));
-        let _ = audio::decode_wav(&b);
+        e.finish().unwrap();
+        // The engine is usable afterwards.
+        let tone: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.07).sin() * 0.3).collect();
+        e.feed(&tone, 16_000, 1).unwrap();
+        assert_eq!(e.finish().unwrap().len(), 1, "{rate} Hz, {channels} channels");
     }
 }
 
-/// Every format the decoder accepts must also be safe to hand to the engine:
-/// odd rates and channel counts, and float data that is not finite.
+/// A file header can claim any sample rate and channel count. Values no
+/// recorder produces are refused instead of resampled: from 1 Hz to 16 kHz
+/// the audio would grow 16 000 times.
 #[test]
-fn engine_accepts_whatever_the_decoder_accepts() {
-    let mut nan = Vec::new();
-    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30, 0.5] {
-        for _ in 0..800 {
-            nan.extend_from_slice(&v.to_le_bytes());
-        }
+fn absurd_rates_and_channel_counts_are_refused() {
+    let mut e = engine();
+    for rate in [0u32, 1, 100, 1_000, 3_999, 384_001, 1_000_000, u32::MAX] {
+        assert!(matches!(e.feed(&[0.0; 1_000], rate, 1), Err(EngineError::Audio(_))), "rate {rate} accepted");
+        assert!(matches!(e.feed_i16(&[0; 1_000], rate, 1), Err(EngineError::Audio(_))), "rate {rate} accepted");
     }
-    let cases = [
-        wav(3, 1, 16_000, 32, &nan),
-        wav(1, 1, 8_000, 8, &[200u8; 8_000]),
-        wav(1, 2, 44_100, 24, &[1u8; 44_100 * 6 / 10]),
-        wav(1, 7, 22_050, 16, &[3u8; 22_050 * 14 / 10]),
-    ];
-    for b in cases {
-        let Ok(pcm) = audio::decode_wav(&b) else { continue };
-        let mut e = Engine::with_backend(Box::new(MockBackend { text: "сәлем".into() }), EngineConfig::new(std::path::PathBuf::from("mock")));
-        let _ = e.feed(&pcm.samples, pcm.sample_rate, pcm.channels);
-        let _ = e.partial();
-        let _ = e.finish();
-    }
-}
-
-/// A WAV header can claim any sample rate. Rates the service would never see
-/// from a real recorder must be refused by the decoder rather than resampled,
-/// because resampling from 1 Hz to 16 kHz multiplies the data 16 000 times.
-#[test]
-fn absurd_sample_rates_are_refused() {
-    for rate in [1u32, 100, 1_000, 1_000_000, u32::MAX] {
-        let b = wav(1, 1, rate, 16, &[0u8; 1_000]);
-        assert!(audio::decode_wav(&b).is_err(), "rate {rate} accepted");
-    }
-    for ch in [0u16, 9, 255, u16::MAX] {
-        let b = wav(1, ch, 16_000, 16, &[0u8; 1_000]);
-        assert!(audio::decode_wav(&b).is_err(), "{ch} channels accepted");
+    for channels in [0u16, 9, 255, u16::MAX] {
+        assert!(matches!(e.feed(&[0.0; 1_000], 16_000, channels), Err(EngineError::Audio(_))), "{channels} channels accepted");
     }
 }

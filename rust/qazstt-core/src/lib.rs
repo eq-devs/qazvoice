@@ -38,17 +38,11 @@ pub mod features_gigaam;
 pub mod kazakh;
 #[cfg(feature = "ort-backend")]
 pub mod punct;
+#[cfg(feature = "ort-backend")]
+pub mod runtime;
 pub mod tts;
 pub mod vad;
 
-pub use audio::{decode_wav, read_wav, PcmAudio, TARGET_SAMPLE_RATE};
-pub use backend::{ctc_greedy_decode, Backend, BackendError, DecodeOptions, MockBackend, ModelFiles, RawSegment, Vocab};
-pub use engine::{Engine, EngineConfig, EngineError, Script, Transcript, Vad};
-pub use features::MelExtractor;
+pub use backend::{Backend, BackendError, DecodeOptions, MockBackend, RawSegment};
+pub use engine::{Engine, EngineConfig, EngineError, Script, Transcript};
 pub use vad::SegmenterConfig;
-
-#[cfg(feature = "ort-backend")]
-pub use backend::fastconformer::{set_thread_spinning, ACCELERATOR};
-
-/// Library version, for FFI consumers to log.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,12 +1,10 @@
 //! Voice activity detection + utterance segmentation.
 //!
-//! An adaptive energy / spectral-flatness VAD. It is deliberately simple and
-//! dependency-free so it runs identically on every target. It tracks a noise
-//! floor, decides speech per 20 ms frame, and emits utterances bounded by
-//! silence, with a hard length cap so memory and latency stay bounded.
-//!
-//! With an ONNX backend, [`silero::SileroVad`] (a neural VAD) can replace the
-//! energy detector via [`Segmenter::with_detector`]; the segmentation logic stays the same.
+//! [`Segmenter`] decides speech per 20 ms frame and emits utterances bounded
+//! by silence, with a hard length cap so memory and latency stay bounded. The
+//! per-frame decision comes from a [`SpeechDetector`]: [`silero::SileroVad`]
+//! (a neural detector) when its model is installed, else [`EnergyVad`], an
+//! adaptive energy detector with no dependencies.
 
 use crate::audio::TARGET_SAMPLE_RATE;
 
@@ -30,13 +28,6 @@ pub struct EnergyVad {
     noise_floor: f32,
     snr_ratio: f32,
     min_rms: f32,
-}
-
-impl Default for EnergyVad {
-    fn default() -> Self {
-        let c = SegmenterConfig::default();
-        Self::new(c.vad_snr, c.vad_min_rms)
-    }
 }
 
 impl EnergyVad {
@@ -91,14 +82,23 @@ impl SpeechDetector for EnergyVad {
     }
 }
 
+/// Shortest and longest pause that can be set to end an utterance, and
+/// shortest and longest cap on an utterance's length, in milliseconds. Values
+/// outside are brought inside ([`SegmenterConfig::within_limits`]): a pause
+/// under one frame would end every utterance at once, and the acoustic model's
+/// memory grows with the square of the utterance's length.
+pub const MIN_SILENCE_LIMITS: (u32, u32) = (100, 10_000);
+pub const MAX_SEGMENT_LIMITS: (u32, u32) = (1_000, 60_000);
+
 /// Segmentation tuning. All durations in milliseconds.
 #[derive(Debug, Clone)]
 pub struct SegmenterConfig {
-    /// Silence needed to close an utterance.
+    /// Silence needed to close an utterance; within [`MIN_SILENCE_LIMITS`].
     pub min_silence_ms: u32,
     /// Speech shorter than this is dropped as noise.
     pub min_speech_ms: u32,
     /// Hard cap; longer utterances are split at the quietest recent frame.
+    /// Within [`MAX_SEGMENT_LIMITS`].
     pub max_segment_ms: u32,
     /// Audio kept before the first speech frame.
     pub pre_roll_ms: u32,
@@ -125,6 +125,15 @@ impl Default for SegmenterConfig {
     }
 }
 
+impl SegmenterConfig {
+    /// This configuration with its pause and its cap inside their limits.
+    pub fn within_limits(mut self) -> Self {
+        self.min_silence_ms = self.min_silence_ms.clamp(MIN_SILENCE_LIMITS.0, MIN_SILENCE_LIMITS.1);
+        self.max_segment_ms = self.max_segment_ms.clamp(MAX_SEGMENT_LIMITS.0, MAX_SEGMENT_LIMITS.1);
+        self
+    }
+}
+
 /// A speech segment in engine-rate samples, with absolute offset in the stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
@@ -133,13 +142,12 @@ pub struct Segment {
     pub samples: Vec<f32>,
 }
 
-impl Segment {
-    pub fn start_secs(&self) -> f32 {
-        self.start_sample as f32 / TARGET_SAMPLE_RATE as f32
-    }
-    pub fn end_secs(&self) -> f32 {
-        (self.start_sample + self.samples.len() as u64) as f32 / TARGET_SAMPLE_RATE as f32
-    }
+/// One 20 ms frame of the open utterance.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// Sum of squares: a forced cut goes where this is lowest.
+    energy: f32,
+    speech: bool,
 }
 
 /// Streaming utterance segmenter. Push 16 kHz mono samples in any chunk size;
@@ -148,17 +156,18 @@ impl Segment {
 pub struct Segmenter {
     cfg: SegmenterConfig,
     detector: Box<dyn SpeechDetector>,
+    /// Samples of a frame not complete yet.
     frame_buf: Vec<f32>,
     pre_roll: std::collections::VecDeque<f32>,
+    /// The open utterance: its audio, and one entry per frame of it.
     current: Vec<f32>,
+    frames: Vec<Frame>,
     current_start: u64,
     in_speech: bool,
+    /// Frames without speech at the end of `current`.
     silence_frames: u32,
-    speech_frames: u32,
     stream_pos: u64,
     ready: Vec<Segment>,
-    // energy per frame of `current`, for choosing a split point on forced cuts
-    frame_energy: Vec<f32>,
 }
 
 impl Segmenter {
@@ -169,18 +178,17 @@ impl Segmenter {
 
     pub fn with_detector(cfg: SegmenterConfig, detector: Box<dyn SpeechDetector>) -> Self {
         Self {
-            cfg,
+            cfg: cfg.within_limits(),
             detector,
             frame_buf: Vec::with_capacity(FRAME_LEN),
             pre_roll: std::collections::VecDeque::new(),
             current: Vec::new(),
+            frames: Vec::new(),
             current_start: 0,
             in_speech: false,
             silence_frames: 0,
-            speech_frames: 0,
             stream_pos: 0,
             ready: Vec::new(),
-            frame_energy: Vec::new(),
         }
     }
 
@@ -193,120 +201,101 @@ impl Segmenter {
     }
 
     /// Push samples (16 kHz mono f32).
-    pub fn push(&mut self, samples: &[f32]) {
-        for &s in samples {
-            self.frame_buf.push(s);
-            if self.frame_buf.len() == FRAME_LEN {
-                let frame = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_LEN));
-                self.process_frame(frame);
+    pub fn push(&mut self, mut samples: &[f32]) {
+        // Complete the frame the last call left open, then take whole frames
+        // straight from the input.
+        if !self.frame_buf.is_empty() {
+            let (head, rest) = samples.split_at((FRAME_LEN - self.frame_buf.len()).min(samples.len()));
+            self.frame_buf.extend_from_slice(head);
+            samples = rest;
+            if self.frame_buf.len() < FRAME_LEN {
+                return;
             }
+            let mut frame = std::mem::take(&mut self.frame_buf);
+            self.process_frame(&frame);
+            frame.clear();
+            self.frame_buf = frame;
         }
+        let mut whole = samples.chunks_exact(FRAME_LEN);
+        for frame in &mut whole {
+            self.process_frame(frame);
+        }
+        self.frame_buf.extend_from_slice(whole.remainder());
     }
 
-    fn process_frame(&mut self, frame: Vec<f32>) {
-        let speech = self.detector.is_speech(&frame);
+    fn process_frame(&mut self, frame: &[f32]) {
+        let speech = self.detector.is_speech(frame);
         let frame_start = self.stream_pos;
         self.stream_pos += FRAME_LEN as u64;
+        let energy = frame.iter().map(|x| x * x).sum::<f32>();
 
         if self.in_speech {
-            let e = frame.iter().map(|x| x * x).sum::<f32>();
-            self.frame_energy.push(e);
-            self.current.extend_from_slice(&frame);
-            if speech {
-                self.silence_frames = 0;
-                self.speech_frames += 1;
-            } else {
-                self.silence_frames += 1;
-            }
-
-            let max_frames = Self::ms_to_frames(self.cfg.max_segment_ms);
+            self.frames.push(Frame { energy, speech });
+            self.current.extend_from_slice(frame);
+            self.silence_frames = if speech { 0 } else { self.silence_frames + 1 };
             if self.silence_frames >= Self::ms_to_frames(self.cfg.min_silence_ms) {
-                self.close_segment(false);
-            } else if (self.current.len() / FRAME_LEN) as u32 >= max_frames {
-                self.close_segment(true);
+                self.close_segment();
+            } else if self.frames.len() as u32 >= Self::ms_to_frames(self.cfg.max_segment_ms) {
+                self.cut_segment();
             }
+        } else if speech {
+            self.in_speech = true;
+            self.silence_frames = 0;
+            // Seed with the pre-roll, whose frames count as quiet.
+            self.current_start = frame_start - self.pre_roll.len() as u64;
+            self.current.clear();
+            self.current.extend(self.pre_roll.drain(..));
+            self.frames.clear();
+            self.frames.resize(self.current.len() / FRAME_LEN, Frame { energy: 0.0, speech: false });
+            self.current.extend_from_slice(frame);
+            self.frames.push(Frame { energy, speech });
         } else {
-            if speech {
-                self.in_speech = true;
-                self.silence_frames = 0;
-                self.speech_frames = 1;
-                // Seed with pre-roll.
-                let pre: Vec<f32> = self.pre_roll.iter().copied().collect();
-                self.current_start = frame_start - pre.len() as u64;
-                self.current = pre;
-                self.frame_energy.clear();
-                // pre-roll frames count as "quiet" for split purposes
-                for _ in 0..(self.current.len() / FRAME_LEN) {
-                    self.frame_energy.push(0.0);
-                }
-                self.current.extend_from_slice(&frame);
-                self.frame_energy.push(frame.iter().map(|x| x * x).sum());
-                self.pre_roll.clear();
-            } else {
-                let cap = self.pre_roll_samples();
-                for &s in &frame {
-                    if self.pre_roll.len() >= cap {
-                        self.pre_roll.pop_front();
-                    }
-                    self.pre_roll.push_back(s);
-                }
-            }
+            let cap = self.pre_roll_samples();
+            self.pre_roll.extend(frame);
+            let extra = self.pre_roll.len().saturating_sub(cap);
+            self.pre_roll.drain(..extra);
         }
     }
 
-    fn close_segment(&mut self, forced: bool) {
-        let min_speech = Self::ms_to_frames(self.cfg.min_speech_ms);
+    fn enough_speech(&self, frames: &[Frame]) -> bool {
+        frames.iter().filter(|f| f.speech).count() as u32 >= Self::ms_to_frames(self.cfg.min_speech_ms)
+    }
+
+    /// The utterance reached its length cap: emit it up to the quietest frame
+    /// of its last 40 %, and go on with the rest as the start of the next one.
+    /// The rest keeps its own count of speech and of closing silence: it is
+    /// an utterance like any other, even if the speaker stops right after
+    /// the cut.
+    fn cut_segment(&mut self) {
+        let n = self.frames.len();
+        let search_from = ((n as f32 * 0.6) as usize).clamp(1, n - 1);
+        let cut_frame = (search_from..n).min_by(|&a, &b| self.frames[a].energy.total_cmp(&self.frames[b].energy)).unwrap_or(search_from);
+        let cut = (cut_frame * FRAME_LEN).min(self.current.len());
+        let rest = self.current.split_off(cut);
+        let rest_frames = self.frames.split_off(cut_frame);
+        if self.enough_speech(&self.frames) {
+            self.ready.push(Segment { start_sample: self.current_start, samples: std::mem::take(&mut self.current) });
+        }
+        self.current_start += cut as u64;
+        self.current = rest;
+        self.frames = rest_frames;
+        self.silence_frames = self.silence_frames.min(self.frames.len() as u32);
+    }
+
+    /// A pause (or the end of the stream) ends the utterance: emit it without
+    /// its trailing silence beyond the post-roll.
+    fn close_segment(&mut self) {
         let silence_tail = self.silence_frames as usize * FRAME_LEN;
         let post_roll = (self.cfg.post_roll_ms as usize * TARGET_SAMPLE_RATE as usize) / 1000;
-
-        if forced {
-            // Split at the lowest-energy frame in the last 40% of the segment,
-            // keep the remainder as the start of the next segment.
-            let n = self.frame_energy.len();
-            let search_from = (n as f32 * 0.6) as usize;
-            let (cut_frame, _) = self.frame_energy[search_from..]
-                .iter()
-                .enumerate()
-                .fold((search_from, f32::MAX), |(bi, be), (i, &e)| {
-                    if e < be {
-                        (search_from + i, e)
-                    } else {
-                        (bi, be)
-                    }
-                });
-            let cut = cut_frame * FRAME_LEN;
-            let rest = self.current.split_off(cut);
-            let rest_energy = self.frame_energy.split_off(cut_frame);
-            let seg = Segment {
-                start_sample: self.current_start,
-                samples: std::mem::take(&mut self.current),
-            };
-            if self.speech_frames >= min_speech {
-                self.ready.push(seg);
-            }
-            self.current_start += cut as u64;
-            self.current = rest;
-            self.frame_energy = rest_energy;
-            self.speech_frames = 0;
-            self.silence_frames = 0;
-            // stay in_speech
-            return;
-        }
-
-        // Normal close: trim trailing silence beyond post_roll.
         let keep = self.current.len().saturating_sub(silence_tail.saturating_sub(post_roll));
         self.current.truncate(keep);
-        let seg = Segment {
-            start_sample: self.current_start,
-            samples: std::mem::take(&mut self.current),
-        };
-        if self.speech_frames >= min_speech && !seg.samples.is_empty() {
-            self.ready.push(seg);
+        let samples = std::mem::take(&mut self.current);
+        if self.enough_speech(&self.frames) && !samples.is_empty() {
+            self.ready.push(Segment { start_sample: self.current_start, samples });
         }
-        self.frame_energy.clear();
+        self.frames.clear();
         self.in_speech = false;
         self.silence_frames = 0;
-        self.speech_frames = 0;
     }
 
     /// Drain completed utterances.
@@ -317,12 +306,12 @@ impl Segmenter {
     /// End of stream: close any open utterance.
     pub fn flush(&mut self) -> Vec<Segment> {
         if !self.frame_buf.is_empty() {
-            let mut f = std::mem::take(&mut self.frame_buf);
-            f.resize(FRAME_LEN, 0.0);
-            self.process_frame(f);
+            let mut frame = std::mem::take(&mut self.frame_buf);
+            frame.resize(FRAME_LEN, 0.0);
+            self.process_frame(&frame);
         }
         if self.in_speech {
-            self.close_segment(false);
+            self.close_segment();
         }
         self.take_ready()
     }
@@ -332,10 +321,9 @@ impl Segmenter {
         self.frame_buf.clear();
         self.pre_roll.clear();
         self.current.clear();
-        self.frame_energy.clear();
+        self.frames.clear();
         self.in_speech = false;
         self.silence_frames = 0;
-        self.speech_frames = 0;
         self.stream_pos = 0;
         self.ready.clear();
     }
@@ -345,11 +333,6 @@ impl Segmenter {
     pub fn open_utterance(&self) -> Option<(u64, &[f32])> {
         self.in_speech.then_some((self.current_start, self.current.as_slice()))
     }
-
-    /// Samples consumed so far.
-    pub fn position(&self) -> u64 {
-        self.stream_pos
-    }
 }
 
 /// Silero VAD v5 (`silero_vad.onnx`, MIT, github.com/snakers4/silero-vad) as a
@@ -357,8 +340,9 @@ impl Segmenter {
 ///
 /// The model scores 512-sample (32 ms) windows with 64 samples of context and
 /// carries a recurrent state; our 20 ms frames are buffered into those windows and
-/// each frame gets the latest window's decision, with hysteresis
-/// (on at `threshold`, off below `threshold - 0.15`), as Silero's own iterator does.
+/// each frame gets the latest window's decision, with hysteresis (on at a
+/// speech probability of [`silero::THRESHOLD`], off 0.15 below it), as
+/// Silero's own iterator does.
 #[cfg(feature = "ort-backend")]
 pub mod silero {
     use super::SpeechDetector;
@@ -369,28 +353,21 @@ pub mod silero {
     const WINDOW: usize = 512;
     const CONTEXT: usize = 64;
     const STATE_LEN: usize = 2 * 128;
+    /// Speech probability at which speech begins.
+    pub const THRESHOLD: f32 = 0.5;
 
     pub struct SileroVad {
         session: Session,
         state: Vec<f32>,
         context: Vec<f32>,
         buf: Vec<f32>,
-        threshold: f32,
         speaking: bool,
     }
 
     impl SileroVad {
-        pub fn load(path: &Path, threshold: f32) -> Result<Self, crate::BackendError> {
-            crate::backend::fastconformer::ensure_runtime()?;
-            let session = crate::backend::fastconformer::cpu_session(path, 1)?;
-            Ok(Self {
-                session,
-                state: vec![0.0; STATE_LEN],
-                context: vec![0.0; CONTEXT],
-                buf: Vec::with_capacity(WINDOW * 2),
-                threshold,
-                speaking: false,
-            })
+        pub fn load(path: &Path) -> Result<Self, crate::BackendError> {
+            let (session, _) = crate::runtime::cpu_session(path, 1, crate::runtime::Tuning::Speed)?;
+            Ok(Self { session, state: vec![0.0; STATE_LEN], context: vec![0.0; CONTEXT], buf: Vec::with_capacity(WINDOW * 2), speaking: false })
         }
 
         /// Speech probability of one 512-sample window.
@@ -417,9 +394,9 @@ pub mod silero {
                 let w: Vec<f32> = self.buf.drain(..WINDOW).collect();
                 // An inference error keeps the previous decision rather than dropping audio.
                 if let Ok(p) = self.score(&w) {
-                    if p >= self.threshold {
+                    if p >= THRESHOLD {
                         self.speaking = true;
-                    } else if p < self.threshold - 0.15 {
+                    } else if p < THRESHOLD - 0.15 {
                         self.speaking = false;
                     }
                 }
@@ -449,6 +426,12 @@ mod tests {
     fn silence(secs: f32) -> Vec<f32> {
         vec![0.0; (16_000.0 * secs) as usize]
     }
+    fn start_secs(s: &Segment) -> f32 {
+        s.start_sample as f32 / 16_000.0
+    }
+    fn end_secs(s: &Segment) -> f32 {
+        (s.start_sample + s.samples.len() as u64) as f32 / 16_000.0
+    }
 
     #[test]
     fn splits_on_silence() {
@@ -461,10 +444,10 @@ mod tests {
         seg.push(&audio);
         let mut segs = seg.take_ready();
         segs.extend(seg.flush());
-        assert_eq!(segs.len(), 2, "got {:?}", segs.iter().map(|s| (s.start_secs(), s.end_secs())).collect::<Vec<_>>());
-        assert!((segs[0].start_secs() - 0.3).abs() < 0.1);
-        assert!((segs[0].end_secs() - 1.7).abs() < 0.15);
-        assert!((segs[1].start_secs() - 2.3).abs() < 0.1);
+        assert_eq!(segs.len(), 2, "got {:?}", segs.iter().map(|s| (start_secs(s), end_secs(s))).collect::<Vec<_>>());
+        assert!((start_secs(&segs[0]) - 0.3).abs() < 0.1);
+        assert!((end_secs(&segs[0]) - 1.7).abs() < 0.15);
+        assert!((start_secs(&segs[1]) - 2.3).abs() < 0.1);
     }
 
     #[test]
@@ -477,7 +460,7 @@ mod tests {
         let segs = seg.flush();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].start_sample, 0);
-        assert!(segs[0].end_secs() > 1.4);
+        assert!(end_secs(&segs[0]) > 1.4);
     }
 
     #[test]
@@ -545,27 +528,85 @@ mod tests {
         assert_eq!(batch, streamed);
     }
 
-    /// Needs `models/silero/silero_vad.onnx` (scripts/fetch_silero.sh); skipped otherwise.
+    /// Speech that ends just after a forced cut is kept: the audio after the
+    /// cut point is up to 40 % of the cap long and belongs to the utterance.
+    #[test]
+    fn speech_that_stops_right_after_a_forced_cut_is_kept() {
+        for extra_ms in [0u32, 20, 100, 240, 400] {
+            let mut seg = Segmenter::new(SegmenterConfig { max_segment_ms: 2_000, ..Default::default() });
+            // Quieter in the middle, so the cut lands well before the end.
+            let mut audio = silence(0.2);
+            audio.extend(tone(1.3, 0.3));
+            audio.extend(tone(0.06, 0.02));
+            audio.extend(tone(0.44 + extra_ms as f32 / 1000.0, 0.3));
+            let spoken = audio.len();
+            audio.extend(silence(1.0));
+            seg.push(&audio);
+            let segs = seg.flush();
+            assert_eq!(segs.len(), 2, "{extra_ms} ms after the cap: {:?}", segs.iter().map(|s| (start_secs(s), end_secs(s))).collect::<Vec<_>>());
+            assert_eq!(segs[0].start_sample + segs[0].samples.len() as u64, segs[1].start_sample);
+            // Everything spoken is in one of the two.
+            assert!(segs[1].start_sample as usize + segs[1].samples.len() >= spoken, "{extra_ms} ms after the cap");
+            assert!(segs[1].samples.len() > 16_000 * 3 / 10, "{} samples after the cut", segs[1].samples.len());
+        }
+    }
+
+    /// Silence that began before a forced cut still counts after it: the
+    /// utterance ends when the pause is long enough, not that much later.
+    #[test]
+    fn a_pause_that_spans_a_forced_cut_ends_the_utterance_on_time() {
+        let mut seg = Segmenter::new(SegmenterConfig { max_segment_ms: 2_000, ..Default::default() });
+        let mut audio = silence(0.2);
+        audio.extend(tone(1.4, 0.3));
+        // The cap (2 s of utterance, pre-roll included) falls 0.4 s into this pause.
+        audio.extend(silence(0.7));
+        seg.push(&audio);
+        let segs = seg.take_ready();
+        assert!(!segs.is_empty() && seg.open_utterance().is_none(), "still open 0.7 s into the pause");
+        assert!(end_secs(segs.last().unwrap()) < 1.9, "{:?}", segs.iter().map(|s| (start_secs(s), end_secs(s))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pause_and_cap_are_kept_within_their_limits() {
+        let cfg = |min_silence_ms, max_segment_ms| SegmenterConfig { min_silence_ms, max_segment_ms, ..Default::default() }.within_limits();
+        assert_eq!((cfg(0, 0).min_silence_ms, cfg(0, 0).max_segment_ms), (100, 1_000));
+        assert_eq!((cfg(u32::MAX, u32::MAX).min_silence_ms, cfg(u32::MAX, u32::MAX).max_segment_ms), (10_000, 60_000));
+        assert_eq!((cfg(600, 25_000).min_silence_ms, cfg(600, 25_000).max_segment_ms), (600, 25_000));
+        // A pause shorter than a frame used to end every utterance at once,
+        // so that nothing was ever long enough to be speech.
+        let mut seg = Segmenter::new(SegmenterConfig { min_silence_ms: 1, max_segment_ms: 1, ..Default::default() });
+        let mut audio = tone(3.0, 0.3);
+        audio.extend(silence(1.0));
+        seg.push(&audio);
+        let segs = seg.flush();
+        // All 3 s of it, and the 100 ms pause that ended it.
+        assert_eq!(segs.iter().map(|s| s.samples.len()).sum::<usize>(), 16_000 * 3 + 1_600, "{} segments", segs.len());
+        assert!(segs.iter().all(|s| !s.samples.is_empty() && s.samples.len() <= 16_000 + FRAME_LEN));
+    }
+
+    /// With the real models (`QAZVOICE_MODELS`): Silero hears the voice's
+    /// speech and not silence.
     #[cfg(feature = "ort-backend")]
     #[test]
     fn silero_finds_speech_not_silence() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/silero/silero_vad.onnx");
-        if !p.exists() {
-            eprintln!("skip: {} missing", p.display());
-            return;
-        }
-        let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fleurs_kk/wav/10021401141536914918.wav");
-        let vad = silero::SileroVad::load(&p, 0.5).unwrap();
+        let Some(dir) = std::env::var_os("QAZVOICE_MODELS").map(std::path::PathBuf::from) else { return eprintln!("QAZVOICE_MODELS not set; skipped") };
+        let vad = silero::SileroVad::load(&dir.join("stt-kk/silero_vad.onnx")).unwrap();
         let mut seg = Segmenter::with_detector(SegmenterConfig::default(), Box::new(vad));
         seg.push(&silence(2.0));
         assert!(seg.flush().is_empty(), "silence must not be speech");
-        if let Ok(pcm) = crate::audio::read_wav(&wav) {
-            seg.reset();
-            seg.push(&pcm.to_engine_format());
-            let segs = seg.flush();
-            assert!(!segs.is_empty());
-            let covered: f32 = segs.iter().map(|s| s.end_secs() - s.start_secs()).sum();
-            assert!(covered > 10.0, "speech covered {covered}s of a 14.9 s utterance");
-        }
+
+        let mut voice = crate::tts::Voice::load(&dir.join("tts-kk"), 2).unwrap();
+        let speech = voice.synthesize_phonemes(&crate::tts::text::phonemize("бүгін ауа райы жақсы, біз саябаққа барамыз."), &Default::default()).unwrap();
+        let mut to16k = crate::audio::Resampler::new(voice.sample_rate(), 16_000);
+        let mut speech16k = to16k.process(&speech);
+        speech16k.extend(to16k.flush());
+        seg.reset();
+        seg.push(&silence(0.5));
+        seg.push(&speech16k);
+        seg.push(&silence(1.0));
+        let segs = seg.flush();
+        let covered: f32 = segs.iter().map(|s| s.samples.len() as f32 / 16_000.0).sum();
+        let spoken = speech16k.len() as f32 / 16_000.0;
+        assert!(covered > 0.8 * spoken && covered < spoken + 0.8, "speech covered {covered} s of {spoken} s");
     }
 }

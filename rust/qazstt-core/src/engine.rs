@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use crate::audio::{self, TARGET_SAMPLE_RATE};
+use crate::audio::{self, MAX_CHANNELS, MAX_RATE, MIN_RATE, TARGET_SAMPLE_RATE};
 use crate::backend::{Backend, BackendError, DecodeOptions};
 use crate::kazakh::{self, HotwordCorrector};
 use crate::vad::{Segment, Segmenter, SegmenterConfig};
@@ -24,28 +24,14 @@ pub enum Script {
     Latin,
 }
 
-/// Which voice activity detector cuts the stream into utterances.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Vad {
-    /// Silero if `silero_vad.onnx` sits next to the acoustic model, else energy.
-    Auto,
-    /// Dependency-free adaptive energy VAD.
-    Energy,
-    /// Silero VAD v5 from this file.
-    Silero(PathBuf),
-}
-
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Directory containing `encoder.onnx` + `tokens.txt`, or the path to the .onnx itself.
     pub model_path: PathBuf,
-    /// Use CUDA / CoreML when the build has that feature; CPU otherwise.
-    pub use_gpu: bool,
     pub decode: DecodeOptions,
+    /// How the stream is cut into utterances. The detector is Silero when
+    /// `silero_vad.onnx` sits next to the acoustic model, else signal energy.
     pub segmenter: SegmenterConfig,
-    pub vad: Vad,
-    /// Silero speech-probability threshold (0..1).
-    pub silero_threshold: f32,
     /// Punctuation + true-casing model directory (`model.onnx`, `sp.model`,
     /// `config.yaml`); `None` = off. Replaces `capitalize` when set.
     pub punct_model: Option<PathBuf>,
@@ -63,11 +49,8 @@ impl EngineConfig {
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
         Self {
             model_path: model_path.into(),
-            use_gpu: true,
             decode: DecodeOptions::default(),
             segmenter: SegmenterConfig::default(),
-            vad: Vad::Auto,
-            silero_threshold: 0.5,
             punct_model: None,
             script: Script::Cyrillic,
             numbers_to_digits: false,
@@ -89,7 +72,8 @@ pub struct Transcript {
 #[derive(Debug)]
 pub enum EngineError {
     Backend(BackendError),
-    Audio(audio::AudioError),
+    /// Audio the engine does not take (see [`Engine::feed`]).
+    Audio(String),
     Config(String),
 }
 
@@ -97,7 +81,7 @@ impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EngineError::Backend(e) => write!(f, "{e}"),
-            EngineError::Audio(e) => write!(f, "{e}"),
+            EngineError::Audio(s) => write!(f, "unsupported audio: {s}"),
             EngineError::Config(s) => write!(f, "config error: {s}"),
         }
     }
@@ -106,11 +90,6 @@ impl std::error::Error for EngineError {}
 impl From<BackendError> for EngineError {
     fn from(e: BackendError) -> Self {
         EngineError::Backend(e)
-    }
-}
-impl From<audio::AudioError> for EngineError {
-    fn from(e: audio::AudioError) -> Self {
-        EngineError::Audio(e)
     }
 }
 
@@ -122,7 +101,6 @@ pub struct Engine {
     script: Script,
     numbers_to_digits: bool,
     capitalize: bool,
-    max_segment_ms: u32,
     vad_name: &'static str,
     /// Keeps filter history between `feed` calls when the input is not 16 kHz.
     resampler: Option<audio::Resampler>,
@@ -141,23 +119,17 @@ impl Engine {
         // A model directory with decoder_joint.onnx is the transducer (TDT) export;
         // model.json naming GigaAM selects the GigaAM char-CTC backend (own features).
         let backend: Box<dyn Backend> = if GigaAmCtc::is_gigaam_model(&cfg.model_path) {
-            Box::new(GigaAmCtc::load(&cfg.model_path, cfg.decode.threads, cfg.use_gpu)?)
+            Box::new(GigaAmCtc::load(&cfg.model_path, cfg.decode.threads)?)
         } else if FastConformerTdt::is_tdt_model(&cfg.model_path) {
-            Box::new(FastConformerTdt::load(&cfg.model_path, cfg.decode.threads, cfg.use_gpu)?)
+            Box::new(FastConformerTdt::load(&cfg.model_path, cfg.decode.threads)?)
         } else {
-            Box::new(FastConformerCtc::load(&cfg.model_path, cfg.decode.threads, cfg.use_gpu)?)
+            Box::new(FastConformerCtc::load(&cfg.model_path, cfg.decode.threads)?)
         };
-        let silero = match &cfg.vad {
-            Vad::Energy => None,
-            Vad::Silero(p) => Some(p.clone()),
-            Vad::Auto => {
-                let dir = if cfg.model_path.is_dir() { cfg.model_path.clone() } else { cfg.model_path.parent().map(PathBuf::from).unwrap_or_default() };
-                Some(dir.join("silero_vad.onnx")).filter(|p| p.exists())
-            }
-        };
+        let dir = if cfg.model_path.is_dir() { cfg.model_path.clone() } else { cfg.model_path.parent().map(PathBuf::from).unwrap_or_default() };
+        let silero = dir.join("silero_vad.onnx");
         let mut engine = Self::with_backend(backend, cfg.clone());
-        if let Some(p) = silero {
-            let vad = crate::vad::silero::SileroVad::load(&p, cfg.silero_threshold)?;
+        if silero.exists() {
+            let vad = crate::vad::silero::SileroVad::load(&silero)?;
             engine.segmenter = Segmenter::with_detector(cfg.segmenter, Box::new(vad));
             engine.vad_name = "silero";
         }
@@ -172,7 +144,6 @@ impl Engine {
         Self {
             backend,
             decode: cfg.decode,
-            max_segment_ms: cfg.segmenter.max_segment_ms,
             segmenter: Segmenter::new(cfg.segmenter),
             hotwords: HotwordCorrector::new(cfg.hotwords.iter(), cfg.hotword_max_ratio, 4),
             script: cfg.script,
@@ -189,9 +160,10 @@ impl Engine {
         self.backend.name()
     }
 
-    /// Where the acoustic model runs: `"cpu"`, or the accelerator (`"cuda"`, …).
-    pub fn device(&self) -> &'static str {
-        self.backend.device()
+    /// Whether the acoustic model's weights are mapped from its file instead
+    /// of copied into memory.
+    pub fn weights_mapped(&self) -> bool {
+        self.backend.weights_mapped()
     }
 
     /// `"silero"` or `"energy"`.
@@ -199,14 +171,24 @@ impl Engine {
         self.vad_name
     }
 
-    /// Feed interleaved f32 PCM at any sample rate / channel count.
-    /// Returns utterances that became final during this call.
+    /// Feed interleaved f32 PCM; returns the utterances that became final
+    /// during this call.
+    ///
+    /// `sample_rate` must be within [`MIN_RATE`]..=[`MAX_RATE`] and `channels`
+    /// within 1..=[`MAX_CHANNELS`], else the call fails with
+    /// [`EngineError::Audio`] and the stream is as it was: the values usually
+    /// come from a file header, which can hold anything. Samples of an
+    /// incomplete last frame are dropped. Values that are not finite count as
+    /// silence.
     pub fn feed(&mut self, samples: &[f32], sample_rate: u32, channels: u16) -> Result<Vec<Transcript>, EngineError> {
+        if !(MIN_RATE..=MAX_RATE).contains(&sample_rate) {
+            return Err(EngineError::Audio(format!("sample rate {sample_rate} Hz (supported: {MIN_RATE} to {MAX_RATE})")));
+        }
+        if !(1..=MAX_CHANNELS).contains(&channels) {
+            return Err(EngineError::Audio(format!("{channels} channels (supported: 1 to {MAX_CHANNELS})")));
+        }
         if samples.is_empty() {
             return Ok(Vec::new());
-        }
-        if channels == 0 || sample_rate == 0 {
-            return Err(EngineError::Config("sample_rate and channels must be > 0".into()));
         }
         let mono = audio::mix_to_mono(samples, channels);
         if sample_rate == TARGET_SAMPLE_RATE {
@@ -227,7 +209,7 @@ impl Engine {
 
     /// Feed i16 PCM (what most microphone APIs hand you).
     pub fn feed_i16(&mut self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<Vec<Transcript>, EngineError> {
-        let f = audio::i16_to_f32(samples);
+        let f: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
         self.feed(&f, sample_rate, channels)
     }
 
@@ -282,38 +264,6 @@ impl Engine {
     pub fn reset(&mut self) {
         self.segmenter.reset();
         self.resampler = None;
-    }
-
-    /// Convenience: transcribe a whole WAV file.
-    ///
-    /// Uses the VAD segmenter; if it finds no speech at all in a file longer than
-    /// 0.5 s (e.g. an extremely quiet recording), falls back to decoding the whole
-    /// file in `max_segment_ms` chunks — CTC handles silence itself.
-    pub fn transcribe_wav(&mut self, path: &std::path::Path) -> Result<Vec<Transcript>, EngineError> {
-        let pcm = audio::read_wav(path)?;
-        self.reset();
-        let mut out = self.feed(&pcm.samples, pcm.sample_rate, pcm.channels)?;
-        out.extend(self.finish()?);
-        if out.is_empty() && pcm.duration_secs() > 0.5 {
-            out = self.transcribe_unsegmented(&pcm.to_engine_format())?;
-        }
-        Ok(out)
-    }
-
-    /// Decode 16 kHz mono audio without VAD, in chunks of `max_segment_ms`.
-    pub fn transcribe_unsegmented(&mut self, audio16k: &[f32]) -> Result<Vec<Transcript>, EngineError> {
-        let chunk = (self.max_segment_ms as usize * TARGET_SAMPLE_RATE as usize / 1000).max(TARGET_SAMPLE_RATE as usize);
-        let segs = audio16k
-            .chunks(chunk)
-            .enumerate()
-            .map(|(i, c)| Segment { start_sample: (i * chunk) as u64, samples: c.to_vec() })
-            .collect();
-        self.run_segments(segs, false)
-    }
-
-    /// Transcribe 16 kHz mono audio that is already one utterance (no VAD).
-    pub fn transcribe_utterance(&mut self, audio16k: &[f32]) -> Result<Vec<Transcript>, EngineError> {
-        self.run_segments(vec![Segment { start_sample: 0, samples: audio16k.to_vec() }], false)
     }
 
     /// `interim`: the text is a preview that will be replaced (see [`Engine::partial`]).
@@ -373,11 +323,6 @@ impl Engine {
         }
         t
     }
-
-    /// Post-process an externally produced raw string with this engine's settings.
-    pub fn postprocess_text(&mut self, raw: &str) -> String {
-        self.postprocess(raw, false)
-    }
 }
 
 #[cfg(test)]
@@ -432,17 +377,27 @@ mod tests {
         assert_eq!(out[0].text, "Qazaqstan");
     }
 
+    /// A file header can claim any rate and channel count: outside the
+    /// supported range nothing is resampled or buffered, and the stream goes on.
     #[test]
-    fn quiet_file_falls_back_to_unsegmented() {
-        // Below even the VAD floor: −80 dBFS tone. Whole-file fallback must kick in.
-        let dir = std::env::temp_dir().join("qazstt_quiet_test.wav");
-        let x: Vec<f32> = (0..32_000).map(|i| (i as f32 * 0.07).sin() * 0.0001).collect();
-        std::fs::write(&dir, crate::audio::encode_wav_mono16(&x, 16_000)).unwrap();
-        let mut e = engine("тыныш", EngineConfig::new("unused"));
-        let out = e.transcribe_wav(&dir).unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].text, "Тыныш");
-        assert_eq!(out[0].start_ms, 0);
+    fn refuses_rates_and_channel_counts_no_recorder_produces() {
+        let mut e = engine("сәлем", EngineConfig::new("unused"));
+        let mut audio = vec![0.0; 8_000];
+        audio.extend(tone(1.0));
+        assert!(e.feed(&audio, 16_000, 1).unwrap().is_empty());
+        for rate in [0u32, 1, 100, 3_999, 384_001, 1_000_000, u32::MAX] {
+            assert!(matches!(e.feed(&[0.0; 64], rate, 1), Err(EngineError::Audio(_))), "rate {rate} accepted");
+            assert!(matches!(e.feed_i16(&[], rate, 1), Err(EngineError::Audio(_))), "rate {rate} accepted for no samples");
+        }
+        for channels in [0u16, 9, 255, u16::MAX] {
+            assert!(matches!(e.feed(&[0.0; 64], 16_000, channels), Err(EngineError::Audio(_))), "{channels} channels accepted");
+        }
+        // The utterance fed before the refused calls is still there.
+        let done = e.feed(&vec![0.0; 16_000], 16_000, 1).unwrap();
+        assert_eq!(done.len(), 1);
+        for (rate, channels) in [(4_000, 1), (384_000, 8), (22_050, 7)] {
+            assert!(e.feed(&vec![0.0; 800], rate, channels).is_ok(), "{rate} Hz, {channels} channels refused");
+        }
     }
 
     #[test]
@@ -463,7 +418,9 @@ mod tests {
     fn capitalization_can_be_disabled() {
         let mut cfg = EngineConfig::new("unused");
         cfg.capitalize = false;
-        let mut e = engine("", cfg);
-        assert_eq!(e.postprocess_text("сәлем"), "сәлем");
+        let mut e = engine("сәлем", cfg);
+        let mut audio = tone(1.0);
+        audio.extend(vec![0.0; 16_000]);
+        assert_eq!(e.feed(&audio, 16_000, 1).unwrap()[0].text, "сәлем");
     }
 }
