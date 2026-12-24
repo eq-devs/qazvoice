@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use ort::session::{RunOptions, Session};
 use ort::value::Tensor;
 
-use super::{text, SynthOptions, VoiceConfig};
+use super::{SynthOptions, VoiceConfig};
 use crate::backend::BackendError;
 
 /// The network: one graph (Piper's export), or the same graph cut in two at the
@@ -20,11 +20,12 @@ enum Model {
 }
 
 /// Audio samples per `z` frame (the vocoder's total upsampling).
-pub const HOP: usize = 256;
-/// Frames of `z` the vocoder needs on each side of a chunk to produce exactly
-/// the samples it would produce inside the whole utterance (its receptive
-/// field is under 12 frames a side; 16 gives bit-identical audio).
-pub const CONTEXT: usize = 16;
+const HOP: usize = 256;
+/// Frames of `z` the vocoder gets on each side of a chunk, so that the chunk
+/// has the samples it would have inside the whole utterance (its receptive
+/// field is under 12 frames a side; with 16 the difference is float rounding,
+/// under 1e-5 of full scale).
+const CONTEXT: usize = 16;
 /// Raw peak of an utterance, assumed for a speaker not heard yet (the voice's
 /// speakers peak at 0.2–0.4). See [`Voice::stream_next`].
 const TYPICAL_PEAK: f32 = 0.3;
@@ -33,7 +34,7 @@ pub struct Voice {
     model: Model,
     config: VoiceConfig,
     multi_speaker: bool,
-    device: &'static str,
+    weights: crate::runtime::Weights,
     /// Vocoder cost in seconds per `z` frame, smoothed over recent runs.
     frame_cost: Option<f32>,
     /// Usual raw peak of an utterance, per speaker id (smoothed).
@@ -67,7 +68,8 @@ struct StopState {
 
 impl Stopper {
     fn new() -> Result<Self, BackendError> {
-        let run = crate::backend::fastconformer::new_run_options().map_err(|e| BackendError::ModelLoad(e.to_string()))?;
+        crate::runtime::ensure_runtime()?;
+        let run = crate::runtime::new_run_options().map_err(|e| BackendError::ModelLoad(e.to_string()))?;
         Ok(Self(Arc::new(StopShared { run, state: Mutex::new(StopState::default()) })))
     }
 
@@ -140,11 +142,6 @@ pub struct PieceStream {
 }
 
 impl PieceStream {
-    /// Frames of audio per chunk, as planned.
-    pub fn plan(&self) -> &[usize] {
-        &self.plan
-    }
-
     pub fn is_done(&self) -> bool {
         self.whole.is_none() && self.next_chunk >= self.plan.len()
     }
@@ -159,7 +156,7 @@ impl PieceStream {
 /// instead of the wait at the start. Each cut costs the vocoder 2 × [`CONTEXT`]
 /// extra frames, so there are at most three chunks. A device that is too slow
 /// gets one chunk (the whole utterance), which is what happens without streaming.
-pub fn plan_chunks(total: usize, ratio: f32, next: usize) -> Vec<usize> {
+fn plan_chunks(total: usize, ratio: f32, next: usize) -> Vec<usize> {
     const MIN_FIRST: usize = 24; // 0.28 s: enough to fill the audio output's start buffer
     const MIN_CHUNK: usize = 16;
     const MAX_CHUNKS: usize = 3;
@@ -209,32 +206,29 @@ impl Voice {
     /// `<name>.encoder.onnx` and `<name>.decoder.onnx` (config `<name>.onnx.json`,
     /// `path` = `<name>.onnx` or the directory); only such a voice streams.
     pub fn load(path: &Path, threads: usize) -> Result<Self, BackendError> {
-        Self::load_on(path, threads, false)
+        Self::load_with(path, threads, crate::runtime::map_weights())
     }
 
-    /// As [`Voice::load`]; with `use_gpu` the voice runs on the build's
-    /// accelerator (`cuda`, …) when that can be set up, else on the CPU.
-    pub fn load_on(path: &Path, threads: usize, use_gpu: bool) -> Result<Self, BackendError> {
-        crate::backend::fastconformer::ensure_runtime()?;
+    fn load_with(path: &Path, threads: usize, map: bool) -> Result<Self, BackendError> {
         let onnx = resolve(path)?;
         let json = PathBuf::from(format!("{}.json", onnx.display()));
         let src = std::fs::read_to_string(&json).map_err(|e| BackendError::ModelLoad(format!("{}: {e}", json.display())))?;
         let config = VoiceConfig::parse(&src).map_err(|e| BackendError::ModelLoad(format!("{}: {e}", json.display())))?;
-        let open = crate::backend::fastconformer::open_session;
-        let (model, multi_speaker, device) = match split_files(&onnx) {
+        let open = |path: &Path| crate::runtime::open(path, threads, crate::runtime::Tuning::Speed, map);
+        let (model, multi_speaker, weights) = match split_files(&onnx) {
             Some((enc, dec)) => {
-                let (encoder, device) = open(&enc, threads, use_gpu)?;
-                let (decoder, _) = open(&dec, threads, use_gpu)?;
+                let (encoder, weights) = open(&enc)?;
+                let (decoder, _) = open(&dec)?;
                 let multi = encoder.inputs().iter().any(|i| i.name() == "sid");
-                (Model::Split { encoder, decoder }, multi, device)
+                (Model::Split { encoder, decoder }, multi, weights)
             }
             None => {
-                let (session, device) = open(&onnx, threads, use_gpu)?;
+                let (session, weights) = open(&onnx)?;
                 let multi = session.inputs().iter().any(|i| i.name() == "sid");
-                (Model::Whole(session), multi, device)
+                (Model::Whole(session), multi, weights)
             }
         };
-        Ok(Self { model, config, multi_speaker, device, frame_cost: None, peaks: Default::default(), stop: Stopper::new()? })
+        Ok(Self { model, config, multi_speaker, weights, frame_cost: None, peaks: Default::default(), stop: Stopper::new()? })
     }
 
     /// Stops this voice's runs from another thread (see [`Stopper`]).
@@ -242,9 +236,10 @@ impl Voice {
         self.stop.clone()
     }
 
-    /// Where the voice runs: `"cpu"`, or the accelerator (`"cuda"`, …).
-    pub fn device(&self) -> &'static str {
-        self.device
+    /// Whether the voice's weights are mapped from its files instead of
+    /// copied into memory.
+    pub fn weights_mapped(&self) -> bool {
+        self.weights == crate::runtime::Weights::Mapped
     }
 
     /// Whether [`Voice::stream`] yields audio before the utterance is finished
@@ -264,24 +259,6 @@ impl Voice {
         } else {
             &[]
         }
-    }
-
-    pub fn config(&self) -> &VoiceConfig {
-        &self.config
-    }
-
-    /// Whole text → audio, sentences joined with `sentence_pause_ms` of silence.
-    pub fn synthesize(&mut self, text_in: &str, opts: &SynthOptions) -> Result<Vec<f32>, BackendError> {
-        let mut out = Vec::new();
-        for ph in text::text_to_phonemes(text_in) {
-            out.extend(self.synthesize_phonemes(&ph, opts)?);
-            out.extend(std::iter::repeat(0.0).take(self.pause_samples(opts)));
-        }
-        Ok(out)
-    }
-
-    pub fn pause_samples(&self, opts: &SynthOptions) -> usize {
-        (self.config.sample_rate as u64 * opts.sentence_pause_ms as u64 / 1000) as usize
     }
 
     /// One sentence of Piper phonemes → audio in [-1, 1].
@@ -488,7 +465,7 @@ fn resolve(path: &Path) -> Result<PathBuf, BackendError> {
 }
 
 /// Every run of a voice goes through its own run options: the arena setting of
-/// [`crate::backend::fastconformer::run_options`], and terminable by [`Stopper`].
+/// [`crate::runtime::run_options`], and terminable by [`Stopper`].
 fn run<'s, const N: usize>(
     session: &'s mut ort::session::Session,
     inputs: impl Into<ort::session::SessionInputs<'s, 's, N>>,
@@ -503,7 +480,6 @@ mod tests {
 
     #[test]
     fn a_stop_reaches_only_the_request_it_names() {
-        crate::backend::fastconformer::ensure_runtime().unwrap();
         let s = Stopper::new().unwrap();
         assert!(s.begin(1));
         s.cancel(1);
@@ -559,6 +535,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// With the real voice (`QAZVOICE_MODELS`), its random variation turned
+    /// off: mapped weights give the very samples that copied weights give,
+    /// and a stream gives the samples of the whole utterance (to within
+    /// float rounding: where it is cut depends on how fast the device is).
+    #[test]
+    fn mapped_weights_and_streams_give_the_same_audio() {
+        let Some(dir) = std::env::var_os("QAZVOICE_MODELS") else { return eprintln!("QAZVOICE_MODELS not set; skipped") };
+        let path = Path::new(&dir).join("tts-kk");
+        let ph = crate::tts::text::phonemize("бүгін ауа райы жақсы, біз саябаққа барамыз.");
+        let say = |map: bool| {
+            let mut v = Voice::load_with(&path, 2, map).unwrap();
+            assert_eq!(v.weights_mapped(), map);
+            (v.config.noise_scale, v.config.noise_w) = (0.0, 0.0);
+            let opts = SynthOptions { speaker: Some(3), speed: 1.0 };
+            let whole = v.synthesize_phonemes(&ph, &opts).unwrap();
+            let mut stream = v.stream(&ph, &opts, 0.0).unwrap();
+            let mut streamed = Vec::new();
+            while let Some(chunk) = v.stream_next(&mut stream).unwrap() {
+                streamed.extend(chunk);
+            }
+            (whole, streamed)
+        };
+        let (mapped, copied) = (say(true), say(false));
+        assert!(mapped.0.len() > 22050, "{} samples", mapped.0.len());
+        assert!(mapped.0 == copied.0, "mapped and copied weights give different audio");
+        for streamed in [&mapped.1, &copied.1] {
+            assert_eq!(streamed.len(), mapped.0.len());
+            let worst = streamed.iter().zip(&mapped.0).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 1e-4, "a stream differs from the whole utterance by {worst}");
         }
     }
 

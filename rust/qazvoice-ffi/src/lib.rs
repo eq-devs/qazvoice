@@ -241,6 +241,7 @@ pub struct QvTts {
     sample_rate: u32,
     speakers: Vec<String>,
     streaming: bool,
+    weights_mapped: bool,
 }
 
 /// Stops a voice's requests from any thread; see [`qv_tts_canceller`].
@@ -277,7 +278,14 @@ pub unsafe extern "C" fn qv_tts_new(path: *const c_char, threads: u32, err_out: 
         tts::Voice::load(Path::new(&path), threads)
     }));
     match r {
-        Ok(Ok(v)) => Box::into_raw(Box::new(QvTts { sample_rate: v.sample_rate(), speakers: v.speakers().to_vec(), streaming: v.can_stream(), stopper: v.stopper(), voice: Mutex::new(v) })),
+        Ok(Ok(v)) => Box::into_raw(Box::new(QvTts {
+            sample_rate: v.sample_rate(),
+            speakers: v.speakers().to_vec(),
+            streaming: v.can_stream(),
+            weights_mapped: v.weights_mapped(),
+            stopper: v.stopper(),
+            voice: Mutex::new(v),
+        })),
         Ok(Err(e)) => {
             write_err(err_out, err_json(backend_kind(&e), &e));
             std::ptr::null_mut()
@@ -289,8 +297,10 @@ pub unsafe extern "C" fn qv_tts_new(path: *const c_char, threads: u32, err_out: 
     }
 }
 
-/// `{"sample_rate", "speakers": [...], "streaming"}`; `streaming` says whether
-/// [`qv_tts_stream_begin`] gives audio before a piece is finished (two-file voices).
+/// `{"sample_rate", "speakers": [...], "streaming", "weights_mapped"}`;
+/// `streaming` says whether [`qv_tts_stream_begin`] gives audio before a piece
+/// is finished (two-file voices), `weights_mapped` whether the voice's weights
+/// are mapped from its files instead of copied into memory.
 ///
 /// # Safety
 /// `h` must come from [`qv_tts_new`].
@@ -300,7 +310,7 @@ pub unsafe extern "C" fn qv_tts_info(h: *const QvTts) -> *mut c_char {
         return out_json(err_json("argument", "null handle"));
     }
     let t = &*h;
-    out_json(json!({"sample_rate": t.sample_rate, "speakers": t.speakers, "streaming": t.streaming}))
+    out_json(json!({"sample_rate": t.sample_rate, "speakers": t.speakers, "streaming": t.streaming, "weights_mapped": t.weights_mapped}))
 }
 
 /// Plans the synthesis of written text: JSON array of
@@ -598,7 +608,6 @@ const HOTWORD_RATIO: f32 = 0.25;
 impl SttConfig {
     fn engine_config(&self) -> EngineConfig {
         let mut cfg = EngineConfig::new(&self.model_path);
-        cfg.use_gpu = false;
         cfg.script = if self.latin { Script::Latin } else { Script::Cyrillic };
         cfg.numbers_to_digits = self.numbers_to_digits;
         cfg.capitalize = self.capitalize;
@@ -798,7 +807,9 @@ pub unsafe extern "C" fn qv_stt_set_hotwords(h: *const QvStt, hotwords_json: *co
     })
 }
 
-/// `{"vad", "punctuation", "backend"}`.
+/// `{"vad", "punctuation", "backend", "weights_mapped"}`; `weights_mapped`
+/// says whether the acoustic model's weights are mapped from its file instead
+/// of copied into memory.
 ///
 /// # Safety
 /// `h` from [`qv_stt_new`].
@@ -809,7 +820,7 @@ pub unsafe extern "C" fn qv_stt_info(h: *const QvStt) -> *mut c_char {
     }
     guard_json(|| {
         let e = lock(&(*h).engine);
-        json!({"vad": e.vad_name(), "punctuation": e.has_punctuation(), "backend": e.backend_name()})
+        json!({"vad": e.vad_name(), "punctuation": e.has_punctuation(), "backend": e.backend_name(), "weights_mapped": e.weights_mapped()})
     })
 }
 

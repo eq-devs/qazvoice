@@ -1,10 +1,10 @@
 //! Acoustic-model backends.
 //!
-//! The production backend is [`fastconformer::FastConformerCtc`]: NVIDIA
-//! FastConformer-Hybrid (kk-ru) with its CTC head exported to ONNX, run through
-//! ONNX Runtime (`ort` crate, feature `onnx`). Everything model-agnostic — CTC
-//! greedy decoding, SentencePiece token handling, timestamps — lives here in
-//! dependency-free Rust and is unit-tested without the runtime.
+//! The models run through ONNX Runtime (`ort` crate) in [`fastconformer`]:
+//! NVIDIA FastConformer-Hybrid (kk-ru) as a transducer (TDT) or with its CTC
+//! head, and GigaAM character CTC. Everything model-agnostic (greedy CTC and
+//! TDT decoding, token handling, timestamps) lives here in dependency-free
+//! Rust and is unit-tested without the runtime.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,6 @@ pub struct RawSegment {
 pub enum BackendError {
     ModelLoad(String),
     Inference(String),
-    NotAvailable(&'static str),
 }
 
 impl fmt::Display for BackendError {
@@ -36,7 +35,6 @@ impl fmt::Display for BackendError {
         match self {
             BackendError::ModelLoad(s) => write!(f, "model load failed: {s}"),
             BackendError::Inference(s) => write!(f, "inference failed: {s}"),
-            BackendError::NotAvailable(s) => write!(f, "backend not available: {s}"),
         }
     }
 }
@@ -64,9 +62,10 @@ pub trait Backend: Send {
     /// Transcribe one utterance of 16 kHz mono f32 audio.
     fn transcribe(&mut self, audio: &[f32], opts: &DecodeOptions) -> Result<Vec<RawSegment>, BackendError>;
     fn name(&self) -> &'static str;
-    /// Where the acoustic model runs: `"cpu"`, `"cuda"`, `"directml"` or `"coreml"`.
-    fn device(&self) -> &'static str {
-        "cpu"
+    /// Whether the model's weights are mapped from its file instead of copied
+    /// into memory (see `runtime::Weights`).
+    fn weights_mapped(&self) -> bool {
+        false
     }
 }
 
@@ -390,8 +389,8 @@ impl CtcPipeline {
 #[cfg(feature = "ort-backend")]
 pub mod fastconformer {
     use super::*;
-    use ort::environment::Environment;
-    use ort::session::{builder::GraphOptimizationLevel, Session};
+    use crate::runtime::{cpu_session, run_options, Tuning, Weights};
+    use ort::session::Session;
     use ort::value::Tensor;
 
     /// FastConformer CTC encoder (NeMo export) via ONNX Runtime.
@@ -404,15 +403,15 @@ pub mod fastconformer {
         pipe: CtcPipeline,
         input_signal: String,
         input_length: Option<String>,
-        device: &'static str,
+        weights: Weights,
     }
 
     impl FastConformerCtc {
-        pub fn load(model_path: &Path, threads: usize, use_gpu: bool) -> Result<Self, BackendError> {
+        pub fn load(model_path: &Path, threads: usize) -> Result<Self, BackendError> {
             let files = ModelFiles::locate(model_path)?;
             let vocab = Vocab::load(&files.tokens)?;
 
-            let (session, device) = open_session(&files.encoder, threads, use_gpu)?;
+            let (session, weights) = cpu_session(&files.encoder, threads, Tuning::Memory)?;
 
             let names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
             let input_signal = names
@@ -422,45 +421,8 @@ pub mod fastconformer {
                 .unwrap_or_else(|| names.first().cloned().unwrap_or_else(|| "audio_signal".into()));
             let input_length = names.iter().find(|n| n.contains("length")).cloned();
 
-            Ok(Self { session, pipe: CtcPipeline::new(vocab), input_signal, input_length, device })
+            Ok(Self { session, pipe: CtcPipeline::new(vocab), input_signal, input_length, weights })
         }
-
-        pub fn vocab(&self) -> &Vocab {
-            &self.pipe.vocab
-        }
-    }
-
-    /// The process-wide ONNX Runtime environment. Since ort rc.11 every session is
-    /// built against an explicit [`Environment`] and only one may exist per
-    /// process, so it is created once here and shared by the encoder, the TDT
-    /// joint, Silero VAD and the punctuation model.
-    ///
-    /// `onnx-dynamic`: dlopens libonnxruntime first. Uses `ORT_DYLIB_PATH` if
-    /// set, else the platform library name (on Android the APK's
-    /// `libonnxruntime.so` from onnxruntime-android is found by soname).
-    pub(crate) fn environment() -> Result<&'static Environment, BackendError> {
-        static ENV: std::sync::OnceLock<Result<Environment, String>> = std::sync::OnceLock::new();
-        ENV.get_or_init(|| {
-            #[cfg(feature = "onnx-dynamic")]
-            let builder = {
-                let lib = std::env::var("ORT_DYLIB_PATH").unwrap_or_else(|_| {
-                    if cfg!(target_os = "macos") { "libonnxruntime.dylib".into() }
-                    else if cfg!(target_os = "windows") { "onnxruntime.dll".into() }
-                    else { "libonnxruntime.so".into() }
-                });
-                ort::init_from(&lib).map_err(|e| format!("loading {lib}: {e}"))?
-            };
-            #[cfg(not(feature = "onnx-dynamic"))]
-            let builder = ort::init();
-            builder.with_name("qazstt").build().map_err(|e| format!("ONNX Runtime environment: {e}"))
-        })
-        .as_ref()
-        .map_err(|e| BackendError::ModelLoad(e.clone()))
-    }
-
-    /// Make sure ONNX Runtime is loaded before building any other session (Silero VAD).
-    pub(crate) fn ensure_runtime() -> Result<(), BackendError> {
-        environment().map(|_| ())
     }
 
     impl Backend for FastConformerCtc {
@@ -472,14 +434,11 @@ pub mod fastconformer {
                 .map_err(|e| BackendError::Inference(e.to_string()))?;
 
             let outputs = if let Some(len_name) = &self.input_length {
-                self.session
-                    .run(ort::inputs![self.input_signal.as_str() => signal, len_name.as_str() => length])
-                    .map_err(|e| BackendError::Inference(e.to_string()))?
+                self.session.run_with_options(ort::inputs![self.input_signal.as_str() => signal, len_name.as_str() => length], run_options())
             } else {
-                self.session
-                    .run(ort::inputs![self.input_signal.as_str() => signal])
-                    .map_err(|e| BackendError::Inference(e.to_string()))?
-            };
+                self.session.run_with_options(ort::inputs![self.input_signal.as_str() => signal], run_options())
+            }
+            .map_err(|e| BackendError::Inference(e.to_string()))?;
 
             // First output is logprobs [1, T', V]
             let (shape, data) = outputs[0]
@@ -513,8 +472,8 @@ pub mod fastconformer {
             "fastconformer-ctc/onnxruntime"
         }
 
-        fn device(&self) -> &'static str {
-            self.device
+        fn weights_mapped(&self) -> bool {
+            self.weights == Weights::Mapped
         }
     }
 
@@ -528,7 +487,7 @@ pub mod fastconformer {
         pipe: CtcPipeline,
         durations: Vec<usize>,
         max_symbols: usize,
-        device: &'static str,
+        weights: Weights,
     }
 
     struct JointSession {
@@ -563,177 +522,6 @@ pub mod fastconformer {
         }
     }
 
-    static SPIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-    /// Whether ONNX Runtime worker threads busy-wait for the next piece of work
-    /// (its default: lowest latency for one session on an idle machine). A
-    /// server that keeps several sessions on a few cores should turn it off:
-    /// spinning threads of an idle session take cores from the one that is working.
-    /// Applies to sessions created afterwards.
-    pub fn set_thread_spinning(on: bool) {
-        SPIN.store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The accelerator this build can use (`use_gpu`), or `"cpu"`.
-    pub const ACCELERATOR: &str = if cfg!(feature = "cuda") {
-        "cuda"
-    } else if cfg!(feature = "directml") {
-        "directml"
-    } else if cfg!(feature = "coreml") {
-        "coreml"
-    } else {
-        "cpu"
-    };
-
-    /// CPU session options shared by every model in the crate.
-    ///
-    /// `QAZSTT_CPU_ARENA=0` turns off ONNX Runtime's CPU memory arena: the arena
-    /// keeps every buffer it ever grew to (a long utterance's activations stay
-    /// allocated for the life of the process); without it, buffers go back to
-    /// the system allocator after each run, at some cost in speed.
-    pub(crate) fn cpu_builder(threads: usize) -> Result<ort::session::builder::SessionBuilder, ort::Error> {
-        let env = environment().map_err(|e| ort::Error::new(e.to_string()))?;
-        // GraphOptimizationLevel::All = rc.10's Level3 (rc.15's Level3 is ORT_ENABLE_LAYOUT,
-        // which onnxruntime < 1.23 rejects).
-        let builder = Session::builder(env)?
-            .with_optimization_level(GraphOptimizationLevel::All)?
-            .with_intra_threads(threads.max(1))?
-            .with_intra_op_spinning(SPIN.load(std::sync::atomic::Ordering::Relaxed))?;
-        if std::env::var("QAZSTT_CPU_ARENA").is_ok_and(|v| v == "0") {
-            return Ok(builder.with_memory_pattern(false)?.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?);
-        }
-        Ok(builder)
-    }
-
-    /// `QAZSTT_GPU_DEVICE` (default 0): which GPU. On Windows DirectML lists the
-    /// integrated GPU first on Optimus laptops; 1 is then the discrete card.
-    #[cfg(any(feature = "cuda", feature = "directml"))]
-    fn gpu_device() -> i32 {
-        let legacy = std::env::var("QAZSTT_DML_DEVICE").ok();
-        std::env::var("QAZSTT_GPU_DEVICE").ok().or(legacy).and_then(|v| v.parse().ok()).unwrap_or(0)
-    }
-
-    /// The same options with the build's accelerator registered. Registration
-    /// errors surface when the session is created (`error_on_failure`), so the
-    /// caller can fall back to the CPU instead of silently running there.
-    #[cfg(any(feature = "cuda", feature = "coreml", feature = "directml"))]
-    fn gpu_builder(threads: usize) -> Result<ort::session::builder::SessionBuilder, ort::Error> {
-        let builder = cpu_builder(threads)?;
-        #[cfg(feature = "cuda")]
-        let builder = {
-            use ort::ep::cuda::ConvAlgorithmSearch as CuDNNConvAlgorithmSearch;
-            use ort::ep::{ArenaExtendStrategy, CUDA as CUDAExecutionProvider};
-            // Speech comes in a new length every time. The default (exhaustive)
-            // cuDNN search benchmarks every convolution again for each new input
-            // shape, which costs far more than it saves; the heuristic pick is instant.
-            // The arena grows by what is asked for, not to the next power of two:
-            // several models share one small card.
-            let mut ep = CUDAExecutionProvider::default()
-                .with_device_id(gpu_device())
-                .with_conv_algorithm_search(CuDNNConvAlgorithmSearch::Heuristic)
-                .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested);
-            // QAZSTT_GPU_MEM_MB: ceiling for this session's device memory arena.
-            if let Some(mb) = std::env::var("QAZSTT_GPU_MEM_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&mb| mb > 0) {
-                ep = ep.with_memory_limit(mb * 1024 * 1024);
-            }
-            builder.with_execution_providers([ep.build().error_on_failure()])?
-        };
-        #[cfg(feature = "coreml")]
-        let builder = {
-            use ort::ep::CoreML as CoreMLExecutionProvider;
-            builder.with_execution_providers([CoreMLExecutionProvider::default().build().error_on_failure()])?
-        };
-        #[cfg(feature = "directml")]
-        let builder = {
-            // DirectML needs sequential execution and memory pattern off (ORT docs).
-            use ort::ep::DirectML as DirectMLExecutionProvider;
-            builder
-                .with_memory_pattern(false)?
-                .with_execution_providers([DirectMLExecutionProvider::default().with_device_id(gpu_device()).build().error_on_failure()])?
-        };
-        Ok(builder)
-    }
-
-    /// Open a model. With `use_gpu` and an accelerator in the build the session
-    /// runs there; if the accelerator cannot be set up (driver or CUDA libraries
-    /// missing, out of device memory) it says so on stderr and runs on the CPU.
-    /// Returns the session and where it runs (`"cuda"`, …, `"cpu"`).
-    pub(crate) fn open_session(path: &Path, threads: usize, use_gpu: bool) -> Result<(Session, &'static str), BackendError> {
-        #[cfg(any(feature = "cuda", feature = "coreml", feature = "directml"))]
-        if use_gpu {
-            match gpu_builder(threads).and_then(|mut b| b.commit_from_file(path)) {
-                Ok(s) => return Ok((s, ACCELERATOR)),
-                Err(e) => eprintln!("warning: {}: {ACCELERATOR} unavailable ({e}); using the CPU", path.display()),
-            }
-        }
-        #[cfg(not(any(feature = "cuda", feature = "coreml", feature = "directml")))]
-        let _ = use_gpu;
-        Ok((cpu_session(path, threads)?, "cpu"))
-    }
-
-    /// A CPU session for `path`. With `QAZSTT_SHARE_WEIGHTS=1`, sessions of the
-    /// same model file share one pre-packed weights container. Measured on the
-    /// server (2 FastConformer engines) it saved nothing and cost 20–50 MB, so
-    /// it is off by default; kept as a switch for other models and ORT versions.
-    pub(crate) fn cpu_session(path: &Path, threads: usize) -> Result<Session, BackendError> {
-        let err = |e: ort::Error| BackendError::ModelLoad(format!("{}: {e}", path.display()));
-        let builder = cpu_builder(threads).map_err(err)?;
-        let mut builder = match shared_weights(path) {
-            Some(w) => builder.with_prepacked_weights(&w).map_err(|e| err(e.into()))?,
-            None => builder,
-        };
-        builder.commit_from_file(path).map_err(err)
-    }
-
-    /// `ort` does not mark the container `Send`/`Sync` because it wraps a raw
-    /// pointer, but ONNX Runtime's `PrepackedWeightsContainer` locks its own
-    /// state and is made to be used by sessions on any thread; the registry
-    /// below only clones the handle under a mutex.
-    struct SharedWeights(ort::session::builder::PrepackedWeights);
-    unsafe impl Send for SharedWeights {}
-    unsafe impl Sync for SharedWeights {}
-
-    /// Run options for the large models (encoder, punctuation, voice): ONNX
-    /// Runtime hands the CPU arena's unused memory back after each run, so one
-    /// long input does not keep its buffers for the life of the process, while
-    /// each run still allocates from the arena. Measured on the TTS voice: same
-    /// speed, about 270 MB less resident memory per voice after synthesis.
-    /// `QAZSTT_ARENA_SHRINK=0` keeps the arena at its high-water mark instead.
-    pub(crate) fn run_options() -> Option<&'static ort::session::RunOptions> {
-        use std::sync::OnceLock;
-        struct Opts(Option<ort::session::RunOptions>);
-        unsafe impl Send for Opts {}
-        unsafe impl Sync for Opts {}
-        static OPTS: OnceLock<Opts> = OnceLock::new();
-        OPTS.get_or_init(|| Opts(arena_shrink().then(|| new_run_options().expect("run options")))).0.as_ref()
-    }
-
-    /// Run options with the settings of [`run_options`] for one owner, which can
-    /// then terminate its own runs without touching other sessions.
-    pub(crate) fn new_run_options() -> ort::Result<ort::session::RunOptions> {
-        let mut o = ort::session::RunOptions::new()?;
-        if arena_shrink() {
-            o.set("memory.enable_memory_arena_shrinkage", "cpu:0")?;
-        }
-        Ok(o)
-    }
-
-    fn arena_shrink() -> bool {
-        !std::env::var("QAZSTT_ARENA_SHRINK").is_ok_and(|v| v == "0")
-    }
-
-    fn shared_weights(path: &Path) -> Option<ort::session::builder::PrepackedWeights> {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        static WEIGHTS: OnceLock<Mutex<HashMap<std::path::PathBuf, SharedWeights>>> = OnceLock::new();
-        if !std::env::var("QAZSTT_SHARE_WEIGHTS").is_ok_and(|v| v == "1") {
-            return None;
-        }
-        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let mut map = WEIGHTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-        Some(map.entry(key).or_insert_with(|| SharedWeights(ort::session::builder::PrepackedWeights::new())).0.clone())
-    }
-
     /// `"key": [a, b, …]` or `"key": n` from the flat `model.json` (no JSON dependency).
     fn json_numbers(src: &str, key: &str) -> Option<Vec<usize>> {
         let rest = &src[src.find(&format!("\"{key}\""))? + key.len() + 2..];
@@ -749,8 +537,7 @@ pub mod fastconformer {
             dir.join("decoder_joint.onnx").exists()
         }
 
-        pub fn load(model_path: &Path, threads: usize, use_gpu: bool) -> Result<Self, BackendError> {
-            ensure_runtime()?;
+        pub fn load(model_path: &Path, threads: usize) -> Result<Self, BackendError> {
             let files = ModelFiles::locate(model_path)?;
             let dir = files.tokens.parent().unwrap_or(Path::new(".")).to_path_buf();
             let vocab = Vocab::load(&files.tokens)?;
@@ -759,10 +546,10 @@ pub mod fastconformer {
             let max_symbols = json_numbers(&meta, "max_symbols_per_step").and_then(|v| v.first().copied()).unwrap_or(10);
             let layers = json_numbers(&meta, "pred_rnn_layers").and_then(|v| v.first().copied()).unwrap_or(1);
             let hidden = json_numbers(&meta, "pred_hidden").and_then(|v| v.first().copied()).unwrap_or(640);
-            let (encoder, device) = open_session(&files.encoder, threads, use_gpu)?;
+            let (encoder, weights) = cpu_session(&files.encoder, threads, Tuning::Memory)?;
             // The joint runs once per emitted token / frame on tiny tensors: one thread is fastest.
-            let joint = JointSession { session: open_session(&dir.join("decoder_joint.onnx"), 1, false)?.0, state_shape: [layers, 1, hidden] };
-            Ok(Self { encoder, joint, pipe: CtcPipeline::new(vocab), durations, max_symbols, device })
+            let joint = JointSession { session: cpu_session(&dir.join("decoder_joint.onnx"), 1, Tuning::Speed)?.0, state_shape: [layers, 1, hidden] };
+            Ok(Self { encoder, joint, pipe: CtcPipeline::new(vocab), durations, max_symbols, weights })
         }
     }
 
@@ -773,11 +560,7 @@ pub mod fastconformer {
             let signal = Tensor::from_array(([1usize, crate::features::N_MELS, t], feat)).map_err(inf)?;
             let length = Tensor::from_array(([1usize], vec![valid as i64])).map_err(inf)?;
             let inputs = ort::inputs!["audio_signal" => signal, "length" => length];
-            let out = match run_options() {
-                Some(o) => self.encoder.run_with_options(inputs, o),
-                None => self.encoder.run(inputs),
-            }
-            .map_err(inf)?;
+            let out = self.encoder.run_with_options(inputs, run_options()).map_err(inf)?;
             let (shape, enc) = out[0].try_extract_tensor::<f32>().map_err(inf)?;
             if shape.len() != 3 {
                 return Err(BackendError::Inference(format!("unexpected encoder shape {shape:?}")));
@@ -797,8 +580,8 @@ pub mod fastconformer {
             "fastconformer-tdt/onnxruntime"
         }
 
-        fn device(&self) -> &'static str {
-            self.device
+        fn weights_mapped(&self) -> bool {
+            self.weights == Weights::Mapped
         }
     }
 
@@ -810,7 +593,7 @@ pub mod fastconformer {
         session: Session,
         vocab: Vocab,
         mel: crate::features_gigaam::GigaMel,
-        device: &'static str,
+        weights: Weights,
     }
 
     /// GigaAM encoder frame: 10 ms hop × 4 subsampling.
@@ -827,12 +610,11 @@ pub mod fastconformer {
 
         /// `model_path`: the directory (picks `model.onnx`, i.e. fp32) or a specific
         /// `.onnx` file such as `model.int8.onnx`.
-        pub fn load(model_path: &Path, threads: usize, use_gpu: bool) -> Result<Self, BackendError> {
-            ensure_runtime()?;
+        pub fn load(model_path: &Path, threads: usize) -> Result<Self, BackendError> {
             let files = ModelFiles::locate(model_path)?;
             let vocab = Vocab::load(&files.tokens)?;
-            let (session, device) = open_session(&files.encoder, threads, use_gpu)?;
-            Ok(Self { session, vocab, mel: crate::features_gigaam::GigaMel::new(), device })
+            let (session, weights) = cpu_session(&files.encoder, threads, Tuning::Memory)?;
+            Ok(Self { session, vocab, mel: crate::features_gigaam::GigaMel::new(), weights })
         }
     }
 
@@ -851,7 +633,7 @@ pub mod fastconformer {
             let n_mels = crate::features_gigaam::N_MELS;
             let features = Tensor::from_array(([1usize, n_mels, t], feat)).map_err(inf)?;
             let lengths = Tensor::from_array(([1usize], vec![t as i64])).map_err(inf)?;
-            let out = self.session.run(ort::inputs!["features" => features, "lengths" => lengths]).map_err(inf)?;
+            let out = self.session.run_with_options(ort::inputs!["features" => features, "lengths" => lengths], run_options()).map_err(inf)?;
             let (shape, data) = out[0].try_extract_tensor::<f32>().map_err(inf)?;
             if shape.len() != 3 {
                 return Err(BackendError::Inference(format!("unexpected log_probs shape {shape:?}")));
@@ -876,8 +658,8 @@ pub mod fastconformer {
             "gigaam-ctc/onnxruntime"
         }
 
-        fn device(&self) -> &'static str {
-            self.device
+        fn weights_mapped(&self) -> bool {
+            self.weights == Weights::Mapped
         }
     }
 }

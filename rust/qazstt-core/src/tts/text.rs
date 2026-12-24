@@ -709,11 +709,6 @@ pub fn phonemize(sentence: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// Whole front end: written text → one phoneme string per sentence.
-pub fn text_to_phonemes(text: &str) -> Vec<String> {
-    sentences(&normalize(text), 200).iter().map(|s| phonemize(s)).filter(|p| !p.is_empty()).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,7 +787,8 @@ mod tests {
 
     #[test]
     fn phonemes_follow_piper_punctuation() {
-        assert_eq!(text_to_phonemes("Сәлем, әлем! Қалайсың?"), vec!["sælˈem, ælˈem!", "qɑɫˈɑjsəŋ?"]);
-        assert_eq!(text_to_phonemes("құрал-жабдық"), vec!["qʊɾˈɑɫʒˈɑbdəq"]);
+        let phonemes = |text: &str| -> Vec<String> { sentences(&normalize(text), 200).iter().map(|s| phonemize(s)).collect() };
+        assert_eq!(phonemes("Сәлем, әлем! Қалайсың?"), vec!["sælˈem, ælˈem!", "qɑɫˈɑjsəŋ?"]);
+        assert_eq!(phonemes("құрал-жабдық"), vec!["qʊɾˈɑɫʒˈɑbdəq"]);
     }
 }

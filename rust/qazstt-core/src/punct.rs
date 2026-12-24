@@ -218,7 +218,7 @@ impl Punctuator {
     /// `dir` holds `model.onnx`, `sp.model`, `config.yaml`.
     pub fn load(dir: &Path, threads: usize) -> Result<Self, BackendError> {
         let onnx = dir.join("model.onnx");
-        let session = crate::backend::fastconformer::cpu_session(&onnx, threads)?;
+        let (session, _) = crate::runtime::cpu_session(&onnx, threads, crate::runtime::Tuning::Memory)?;
         Ok(Self { session, sp: SentencePiece::load(&dir.join("sp.model"))?, post_labels: read_post_labels(&dir.join("config.yaml"))?, max_len: 256 })
     }
 
@@ -244,11 +244,7 @@ impl Punctuator {
         let t = ids.len();
         let input = Tensor::from_array(([1usize, t], ids.clone())).map_err(inf)?;
         let inputs = ort::inputs!["input_ids" => input];
-        let outputs = match crate::backend::fastconformer::run_options() {
-            Some(o) => self.session.run_with_options(inputs, o),
-            None => self.session.run(inputs),
-        }
-        .map_err(inf)?;
+        let outputs = self.session.run_with_options(inputs, crate::runtime::run_options()).map_err(inf)?;
         let (_, post) = outputs["post_preds"].try_extract_tensor::<i64>().map_err(inf)?;
         let (cap_shape, cap) = outputs["cap_preds"].try_extract_tensor::<bool>().map_err(inf)?;
         let cap_w = cap_shape[2] as usize;

@@ -31,6 +31,7 @@ fn tts_then_stt_round_trip() {
         let rate = info["sample_rate"].as_u64().unwrap() as u32;
         assert_eq!(rate, 22050);
         assert_eq!(info["speakers"].as_array().unwrap().len(), 6);
+        assert_eq!(info["weights_mapped"], cfg!(target_pointer_width = "64"));
 
         let text = "Бүгін ауа райы жақсы. Біз саябаққа барамыз.";
         let plan: Value = serde_json::from_str(&s(qv_tts_plan(CString::new(text).unwrap().as_ptr()))).unwrap();
@@ -58,6 +59,7 @@ fn tts_then_stt_round_trip() {
         assert!(!stt.is_null(), "{}", s(err));
         let info: Value = serde_json::from_str(&s(qv_stt_info(stt))).unwrap();
         assert_eq!(info["vad"], "silero");
+        assert_eq!(info["weights_mapped"], cfg!(target_pointer_width = "64"));
         let mut text_out = String::new();
         for chunk in pcm.chunks(2205) {
             let v: Value = serde_json::from_str(&s(qv_stt_feed_i16(stt, chunk.as_ptr(), chunk.len(), rate, 1))).unwrap();

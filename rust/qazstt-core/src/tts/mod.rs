@@ -2,8 +2,11 @@
 //! Piper / VITS voice exported to ONNX.
 //!
 //! ```ignore
-//! let mut v = qazstt_core::tts::Voice::load("models/tts-kk".as_ref(), 2)?;
-//! let pcm = v.synthesize("Сәлем, әлем!", &Default::default())?; // f32 mono at v.sample_rate()
+//! use qazstt_core::tts::{text, Voice};
+//! let mut voice = Voice::load("models/tts-kk".as_ref(), 2)?;
+//! for sentence in text::sentences(&text::normalize("Сәлем, әлем! 2024 жыл."), 200) {
+//!     let pcm = voice.synthesize_phonemes(&text::phonemize(&sentence), &Default::default())?; // f32 mono at voice.sample_rate()
+//! }
 //! ```
 //!
 //! | module  | role                                                     | deps |
@@ -17,22 +20,20 @@ pub mod text;
 #[cfg(feature = "ort-backend")]
 mod voice;
 #[cfg(feature = "ort-backend")]
-pub use voice::{plan_chunks, PieceStream, Stopper, Voice, CONTEXT, HOP};
+pub use voice::{PieceStream, Stopper, Voice};
 
 /// Per-request synthesis settings.
 #[derive(Debug, Clone)]
 pub struct SynthOptions {
     /// Speaker index (multi-speaker voices); `None` = the voice's default.
     pub speaker: Option<usize>,
-    /// 1.0 = natural pace; 1.25 = 25 % faster.
+    /// 1.0 = natural pace; 1.25 = 25 % faster. Kept within 0.5–2.0.
     pub speed: f32,
-    /// Silence inserted after each sentence.
-    pub sentence_pause_ms: u32,
 }
 
 impl Default for SynthOptions {
     fn default() -> Self {
-        Self { speaker: None, speed: 1.0, sentence_pause_ms: 250 }
+        Self { speaker: None, speed: 1.0 }
     }
 }
 
