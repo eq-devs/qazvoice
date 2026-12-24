@@ -201,7 +201,15 @@ impl Engine {
 
     /// Feed interleaved f32 PCM at any sample rate / channel count.
     /// Returns utterances that became final during this call.
+    ///
+    /// Samples that are not numbers are taken as silence and the rest is held
+    /// to [-1, 1]: one such sample would otherwise spoil its whole utterance.
     pub fn feed(&mut self, samples: &[f32], sample_rate: u32, channels: u16) -> Result<Vec<Transcript>, EngineError> {
+        self.feed_clean(&audio::sanitized(samples), sample_rate, channels)
+    }
+
+    /// [`Engine::feed`] for samples known to be numbers in [-1, 1].
+    fn feed_clean(&mut self, samples: &[f32], sample_rate: u32, channels: u16) -> Result<Vec<Transcript>, EngineError> {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
@@ -228,7 +236,7 @@ impl Engine {
     /// Feed i16 PCM (what most microphone APIs hand you).
     pub fn feed_i16(&mut self, samples: &[i16], sample_rate: u32, channels: u16) -> Result<Vec<Transcript>, EngineError> {
         let f = audio::i16_to_f32(samples);
-        self.feed(&f, sample_rate, channels)
+        self.feed_clean(&f, sample_rate, channels)
     }
 
     /// End of stream. Flushes the open utterance.
@@ -457,6 +465,41 @@ mod tests {
         let done = e.feed(&vec![0.0; 16_000], 16_000, 1).unwrap();
         assert_eq!(done.len(), 1);
         assert!(e.partial().unwrap().is_none());
+    }
+
+    /// A backend that keeps the audio it is given.
+    struct Sees(std::sync::Arc<std::sync::Mutex<Vec<f32>>>);
+    impl Backend for Sees {
+        fn transcribe(&mut self, audio: &[f32], _opts: &DecodeOptions) -> Result<Vec<crate::backend::RawSegment>, BackendError> {
+            self.0.lock().unwrap().extend_from_slice(audio);
+            Ok(vec![crate::backend::RawSegment { start_ms: 0, end_ms: (audio.len() / 16) as u32, text: "сәлем".into() }])
+        }
+        fn name(&self) -> &'static str {
+            "sees"
+        }
+    }
+
+    /// Float input can carry anything. One sample that is not a number, or far
+    /// outside [-1, 1], used to cost the whole utterance: it spoils the level
+    /// the detector goes by and every feature frame the model gets.
+    #[test]
+    fn a_sample_that_is_not_a_number_does_not_cost_the_utterance() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30] {
+            for rate in [16_000u32, 44_100] {
+                let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut e = Engine::with_backend(Box::new(Sees(seen.clone())), EngineConfig::new("unused"));
+                let n = rate as usize;
+                let mut audio = vec![0.0; n / 2];
+                audio.extend((0..n).map(|i| (2.0 * std::f32::consts::PI * 180.0 * i as f32 / rate as f32).sin() * 0.3));
+                audio.extend(vec![0.0; n]);
+                audio[n / 100] = bad; // in the silence before the speech
+                audio[n] = bad; // and inside it
+                let mut out = e.feed(&audio, rate, 1).unwrap();
+                out.extend(e.finish().unwrap());
+                assert_eq!(out.len(), 1, "{bad} at {rate} Hz: the utterance is lost");
+                assert!(seen.lock().unwrap().iter().all(|v| v.abs() <= 1.0), "{bad} at {rate} Hz reached the model");
+            }
+        }
     }
 
     #[test]

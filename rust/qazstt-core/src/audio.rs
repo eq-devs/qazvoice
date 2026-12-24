@@ -201,6 +201,17 @@ pub fn encode_wav_mono16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     out
 }
 
+/// Float samples as the engine can use them: what is not a number becomes
+/// silence, the rest is held to [-1, 1] (as [`decode_wav`] does for float
+/// files). Clean input, which is what a recorder gives, is borrowed.
+pub fn sanitized(samples: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    // NaN fails the comparison, so it counts as not clean.
+    if samples.iter().all(|v| v.abs() <= 1.0) {
+        return std::borrow::Cow::Borrowed(samples);
+    }
+    std::borrow::Cow::Owned(samples.iter().map(|&v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }).collect())
+}
+
 /// Convert interleaved i16 PCM to f32.
 pub fn i16_to_f32(input: &[i16]) -> Vec<f32> {
     input.iter().map(|&s| s as f32 / 32768.0).collect()
