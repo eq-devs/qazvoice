@@ -308,10 +308,18 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 /// of a hotword and at least as close to that hotword as to any other.
 /// Multi-word hotwords are matched against sliding windows of the same length.
 pub struct HotwordCorrector {
-    // (lowercase tokens, original form)
-    entries: Vec<(Vec<String>, String)>,
-    max_ratio: f32,
+    entries: Vec<Hotword>,
     min_len: usize,
+}
+
+struct Hotword {
+    /// As given, for the output.
+    original: String,
+    /// Lowercase words joined by single spaces, for comparing.
+    joined: String,
+    words: usize,
+    /// Edits within which a window counts as this hotword.
+    allowed: usize,
 }
 
 impl HotwordCorrector {
@@ -328,16 +336,15 @@ impl HotwordCorrector {
             if hw.is_empty() {
                 continue;
             }
-            let toks: Vec<String> = hw.split_whitespace().map(|t| t.to_lowercase()).collect();
-            entries.push((toks, hw.to_string()));
+            let words: Vec<String> = hw.split_whitespace().map(|t| t.to_lowercase()).collect();
+            let joined = words.join(" ");
+            let allowed = (joined.chars().count() as f32 * max_ratio).floor() as usize;
+            entries.push(Hotword { original: hw.to_string(), joined, words: words.len(), allowed });
         }
-        // Longer phrases first so multi-word matches win over single-word ones.
-        entries.sort_by_key(|(toks, _)| std::cmp::Reverse(toks.len()));
-        Self {
-            entries,
-            max_ratio,
-            min_len,
-        }
+        // Longer phrases first so multi-word matches win over single-word ones
+        // (a stable sort: hotwords of one length keep the order they were given in).
+        entries.sort_by_key(|e| std::cmp::Reverse(e.words));
+        Self { entries, min_len }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -348,46 +355,50 @@ impl HotwordCorrector {
         if self.entries.is_empty() {
             return text.to_string();
         }
-        let tokens: Vec<String> = text.split_whitespace().map(|t| t.to_string()).collect();
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        // Each token without its trailing punctuation, and that punctuation.
+        let parts: Vec<(String, String)> = tokens.iter().map(|t| split_punct(t)).collect();
+        let lower: Vec<String> = parts.iter().map(|(core, _)| core.to_lowercase()).collect();
         let mut out: Vec<String> = Vec::with_capacity(tokens.len());
         let mut i = 0;
-        'outer: while i < tokens.len() {
-            for (hw_toks, original) in &self.entries {
-                let n = hw_toks.len();
-                if i + n > tokens.len() {
+        while i < tokens.len() {
+            // The closest hotword among the longest phrases that match here;
+            // of two equally close, the one given first.
+            let mut best: Option<(usize, &Hotword)> = None;
+            let (mut window, mut window_words) = (String::new(), 0);
+            for hw in &self.entries {
+                if best.is_some_and(|(_, b)| b.words > hw.words) {
+                    break;
+                }
+                if i + hw.words > tokens.len() {
                     continue;
                 }
-                let window: Vec<(String, String)> = tokens[i..i + n]
-                    .iter()
-                    .map(|t| split_punct(t))
-                    .collect();
-                let core_joined = window
-                    .iter()
-                    .map(|(w, _)| w.to_lowercase())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let hw_joined = hw_toks.join(" ");
-                if core_joined.chars().count() < self.min_len {
+                if window_words != hw.words {
+                    window = lower[i..i + hw.words].join(" ");
+                    window_words = hw.words;
+                }
+                if window.chars().count() < self.min_len {
                     continue;
                 }
-                let d = edit_distance(&core_joined, &hw_joined);
-                let allowed = (hw_joined.chars().count() as f32 * self.max_ratio).floor() as usize;
-                if d <= allowed {
-                    // Preserve trailing punctuation of the last token.
-                    let trailing = &window[n - 1].1;
-                    let mut replaced = original.clone();
-                    // Preserve capitalization if the source token started uppercase.
-                    if window[0].0.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
-                        replaced = capitalize_first(&replaced);
-                    }
-                    replaced.push_str(trailing);
-                    out.push(replaced);
-                    i += n;
-                    continue 'outer;
+                let d = edit_distance(&window, &hw.joined);
+                if d <= hw.allowed && best.is_none_or(|(closest, _)| d < closest) {
+                    best = Some((d, hw));
                 }
             }
-            out.push(tokens[i].clone());
-            i += 1;
+            let Some((_, hw)) = best else {
+                out.push(tokens[i].to_string());
+                i += 1;
+                continue;
+            };
+            let mut replaced = hw.original.clone();
+            // Preserve capitalization if the source token started uppercase.
+            if parts[i].0.chars().next().is_some_and(|c| c.is_uppercase()) {
+                replaced = capitalize_first(&replaced);
+            }
+            // Preserve trailing punctuation of the last token.
+            replaced.push_str(&parts[i + hw.words - 1].1);
+            out.push(replaced);
+            i += hw.words;
         }
         out.join(" ")
     }
@@ -673,6 +684,24 @@ mod tests {
         );
         // Far-off words are not touched.
         assert_eq!(hw.apply("Астана қаласы"), "Астана қаласы");
+    }
+
+    /// The doc of the corrector promises the closest hotword. It took the
+    /// first one within reach, so a word that was a hotword already could be
+    /// rewritten into the one listed before it.
+    #[test]
+    fn hotwords_snap_to_the_closest_not_the_first() {
+        let hw = HotwordCorrector::new(["Алматы", "Алмалы"], 0.25, 4);
+        assert_eq!(hw.apply("алмалы ауданы"), "Алмалы ауданы");
+        assert_eq!(hw.apply("алматы қаласы"), "Алматы қаласы");
+        let hw = HotwordCorrector::new(["Алмалы", "Алматы"], 0.25, 4);
+        assert_eq!(hw.apply("алматы қаласы"), "Алматы қаласы");
+        // Equally close: the one listed first.
+        assert_eq!(hw.apply("алмасы"), "Алмалы");
+        // A longer phrase still wins over a word inside it.
+        let hw = HotwordCorrector::new(["Назарбаев", "Назарбаев Университеті"], 0.25, 4);
+        assert_eq!(hw.apply("назарбаев универститеті жақсы"), "Назарбаев Университеті жақсы");
+        assert_eq!(hw.apply("назарбаев келді"), "Назарбаев келді");
     }
 
     #[test]
