@@ -247,6 +247,61 @@ Every error is a `QazException` subtype: `QazModelNotInstalled`,
 `QazInsufficientStorage`, `QazChecksumMismatch`, `QazNetworkError`,
 `QazUnsupportedDevice`, `QazPermissionDenied`, `QazCancelled` and `QazEngineError`.
 
+## Limits
+
+What the plugin takes, and what it does at the edges.
+
+| | range | outside it |
+|---|---|---|
+| Audio to recognize: sample rate | 4,000–384,000 Hz | `QazEngineError` of kind `audio` |
+| Audio to recognize: channels | 1–8, mixed to one | `QazEngineError` of kind `audio` |
+| A sample | a number up to ±2³¹ (speech is within ±1) | counts as silence |
+| `minSilence` | 100 ms–10 s, 600 ms by default | brought to the nearest limit |
+| `maxSegment` | 1–60 s, 25 s by default | brought to the nearest limit |
+| `speed` | 0.5–2.0 | `RangeError` |
+| `speaker` | an index of `speakers` (0–5) | `RangeError` |
+| `sentencePause` | 0–60 s, 250 ms by default | `RangeError` |
+| `threads` | 1 and up; 0 chooses 2–4 by CPU count | |
+
+Recognition:
+
+- An utterance ends after `minSilence` without speech, and is returned with
+  0.2 s of the audio before and after it. Speech shorter than 0.25 s is not an
+  utterance.
+- An utterance longer than `maxSegment` is cut at the quietest moment of its
+  last 40% and goes on as the next one. Nothing is lost at the cut.
+- Interim results come about every 0.7 s while someone speaks, for speech of
+  0.3 s and more, without punctuation. Each one recognizes the whole
+  utterance so far: a device that needs more than a quarter of a second for
+  it gets them less often (one, then a wait twice as long as it took), so
+  they never hold up the audio or the final result.
+- A recognizer runs one session or one `transcribeFile` at a time. A new
+  session cancels the one before it; `transcribeFile` during a session throws
+  a `StateError`.
+- `transcribeFile` reads 16-bit PCM WAV files as they are, 5 s at a time.
+  Anything else is first decoded to a temporary PCM file as large as the
+  uncompressed audio (10 MB a minute at 44.1 kHz stereo); the free storage
+  is checked before.
+
+Speech:
+
+- Text of any length is split into sentences, and a sentence longer than 200
+  characters at its commas or spaces.
+- `speak` keeps at most 30 s of audio ahead of the playback position.
+- `synthesizeAll` returns the whole audio in memory (2.6 MB a minute);
+  `synthesize` and `saveAudio` handle it sentence by sentence.
+
+Memory:
+
+- On 64-bit devices a loaded model's weights are mapped from its files: they
+  do not count as the app's own memory, and the system can drop and re-read
+  them. A model can be updated or deleted while it is loaded: the work in
+  progress finishes with the old files. On 32-bit devices the weights are
+  copied into memory.
+- A model loads on first use and is released after `idleTimeout` (3 minutes
+  by default), or when the system reports memory pressure and nothing is
+  speaking or listening.
+
 ## Testing your app
 
 `QazVoice.useMock()` swaps in fake engines and a fake platform: no native code,

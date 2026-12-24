@@ -1,3 +1,51 @@
+## Unreleased
+
+Measured on a 4-core x86-64 Linux machine with ONNX Runtime 1.22, against
+0.0.6; the same on a phone is still to be measured.
+
+- Memory. On 64-bit devices a loaded model's weights are mapped from the model
+  files instead of copied into memory. The app's own memory at its peak: with
+  the voice 133 MB instead of 272 MB (69 MB between sentences), with the
+  recognizer 87 MB instead of 371 MB, with the recognizer and punctuation
+  97 MB instead of 571 MB, with the high-accuracy recognizer 40 MB instead of
+  536 MB. The output is the same bit for bit. The recognizer and the
+  punctuation model also no longer keep ONNX Runtime's second copy of their
+  quantized weights, which costs 9–15% of the recognition speed gained below.
+- Recognition speed. Audio that is not at 16 kHz is resampled about 75 times
+  faster (0.14 ms per second of audio instead of 10 ms), and the features of
+  both recognizers are computed 5.7 times faster. A 22 kHz file is recognized
+  70–82 times faster than real time instead of 43–44 (63–65 instead of 42–43
+  with punctuation), and 63–69 instead of 37–39 with the high-accuracy model.
+  The recognized text and its times are the same. The voice is as fast as
+  before.
+- Interim results adapt to the device: the next one waits at least twice as
+  long as the last one took, so they take a third of the engine at most.
+  Before, on a slow device or late in a long utterance, they could take most
+  of it and delay the final result.
+- `saveAudio` writes the file sentence by sentence. A long text no longer
+  needs three copies of its whole audio in memory, and a failed synthesis
+  leaves no partial file.
+- Fixed: after an utterance was cut at `maxSegment`, speech that ended within
+  the next 0.25 s was lost, and a pause that began before the cut did not end
+  the next utterance on time.
+- Fixed: a `minSilence` under 20 ms made the recognizer return nothing.
+  `minSilence` is now kept within 100 ms–10 s and `maxSegment` within 1–60 s.
+- Fixed: `transcribeFile` sized its read buffer from the sample rate and
+  channel count in the file's header, unchecked. Rates outside
+  4,000–384,000 Hz and channel counts outside 1–8 are refused with a
+  `QazEngineError` of kind `audio`, in sessions too.
+- Fixed: infinite sample values made a recognizer without Silero deaf until
+  it was reset. Samples that are not numbers count as silence.
+- Fixed: the level reported during `speak` drifted behind the audio, by up to
+  23 ms for each chunk played (seconds by the end of a long text).
+- `sentencePause` must be within 0–60 s (`RangeError` otherwise, as for
+  `speed`).
+- iOS: model files are kept readable while the device is locked, also in apps
+  that set complete data protection, so speech in the background keeps working
+  with mapped models.
+- The README has a new section, Limits, with every range the plugin accepts
+  and what happens outside it.
+
 ## 0.0.6
 
 - `QazTts.stop()` and cancelling a `synthesize` stream now stop the synthesis
