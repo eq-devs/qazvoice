@@ -235,7 +235,8 @@ class QazTts extends ModelEngine {
   /// while the consumer handles the current one. Cancel the subscription to stop.
   ///
   /// [speaker] indexes [speakers]; [speed] 1.0 is natural (0.5–2.0);
-  /// [sentencePause] is the silence after each sentence.
+  /// [sentencePause] is the silence after each sentence (0–60 s). Values
+  /// outside these ranges throw a [RangeError].
   ///
   /// With [lowLatency] the first piece is delivered in several chunks while it
   /// is still being synthesized, so playback can start sooner ([speak] does
@@ -248,7 +249,7 @@ class QazTts extends ModelEngine {
       Duration sentencePause = const Duration(milliseconds: 250),
       bool lowLatency = false}) {
     checkOpen();
-    _checkArgs(speaker, speed);
+    _checkArgs(speaker, speed, sentencePause);
     late StreamController<TtsChunk> c;
     var cancelled = false;
     // Stops the synthesis running for this stream inside the engine, so a
@@ -283,8 +284,7 @@ class QazTts extends ModelEngine {
 
           Future<Int16List>? lookAhead(int i) {
             if (i >= plan.length) return null;
-            return _synthCached(plan[i].piece, speaker, speed, stop)
-              ..ignore();
+            return _synthCached(plan[i].piece, speaker, speed, stop)..ignore();
           }
 
           var first = 0;
@@ -366,7 +366,10 @@ class QazTts extends ModelEngine {
     return c.stream;
   }
 
-  /// The whole text as one PCM buffer (pauses included).
+  /// The whole text as one PCM buffer (pauses included): 2.6 MB a minute,
+  /// and twice that while it is put together. For a long text, [synthesize]
+  /// gives the audio sentence by sentence and [saveAudio] writes it to a file
+  /// that way.
   Future<Int16List> synthesizeAll(String text,
       {int speaker = 0,
       double speed = 1.0,
@@ -389,29 +392,49 @@ class QazTts extends ModelEngine {
       pcm16ToWav(pcm, sampleRate);
 
   /// Synthesizes [text] into a file at [path] ([QazAudioFormat.wav] or
-  /// [QazAudioFormat.m4a]) and returns it.
+  /// [QazAudioFormat.m4a]) and returns it. The audio goes to disk sentence by
+  /// sentence, so a long text takes no more memory than a short one, and the
+  /// file appears at [path] only when it is complete.
   Future<File> saveAudio(String path, String text,
       {QazAudioFormat format = QazAudioFormat.wav,
       int speaker = 0,
       double speed = 1.0,
       Duration sentencePause = const Duration(milliseconds: 250)}) async {
-    final pcm = await synthesizeAll(text,
+    // Bad arguments throw here, before any file exists.
+    final chunks = synthesize(text,
         speaker: speaker, speed: speed, sentencePause: sentencePause);
+    final wav = format == QazAudioFormat.wav;
+    final p = QazVoice.internals.platform;
     final out = File(path);
     await out.parent.create(recursive: true);
-    switch (format) {
-      case QazAudioFormat.wav:
-        await out.writeAsBytes(pcm16ToWav(pcm, sampleRate), flush: true);
-      case QazAudioFormat.m4a:
-        final p = QazVoice.internals.platform;
-        final tmp = File(
-            '${await p.tempDir()}/qazvoice_${DateTime.now().microsecondsSinceEpoch}.pcm');
-        try {
-          await tmp.writeAsBytes(pcm16ToBytes(pcm), flush: true);
-          await p.encodeM4a(tmp.path, sampleRate, out.path);
-        } finally {
-          if (await tmp.exists()) await tmp.delete();
+    final part = File(wav
+        ? '$path.part'
+        : '${await p.tempDir()}/qazvoice_${DateTime.now().microsecondsSinceEpoch}.pcm');
+    try {
+      final file = await part.open(mode: FileMode.write);
+      try {
+        var bytes = 0;
+        if (wav) await file.writeFrom(wavHeader(0, sampleRate));
+        await for (final c in chunks) {
+          await file.writeFrom(pcm16ToBytes(c.pcm));
+          bytes += c.pcm.lengthInBytes;
         }
+        if (wav) {
+          // The header again, now that the length is known.
+          await file.setPosition(0);
+          await file.writeFrom(wavHeader(bytes, sampleRate));
+        }
+        await file.flush();
+      } finally {
+        await file.close();
+      }
+      if (wav) {
+        await part.rename(out.path);
+      } else {
+        await p.encodeM4a(part.path, sampleRate, out.path);
+      }
+    } finally {
+      if (await part.exists()) await part.delete();
     }
     return out;
   }
@@ -426,7 +449,7 @@ class QazTts extends ModelEngine {
       double speed = 1.0,
       Duration sentencePause = const Duration(milliseconds: 250)}) async {
     checkOpen();
-    _checkArgs(speaker, speed);
+    _checkArgs(speaker, speed, sentencePause);
     // Claim the slot synchronously, so concurrent speak() calls each stop the
     // one before them and only the newest keeps playing.
     final previous = _speech;
@@ -516,12 +539,18 @@ class QazTts extends ModelEngine {
     }
   }
 
-  void _checkArgs(int speaker, double speed) {
+  void _checkArgs(int speaker, double speed, Duration sentencePause) {
     if (speaker < 0 || (speakers.isNotEmpty && speaker >= speakers.length)) {
       throw RangeError.range(speaker, 0, speakers.length - 1, 'speaker');
     }
     if (!(speed >= 0.5 && speed <= 2.0)) {
       throw RangeError.value(speed, 'speed', 'must be within 0.5–2.0');
+    }
+    // The pause is audio too: silence appended to the sentence.
+    if (sentencePause.isNegative ||
+        sentencePause > const Duration(seconds: 60)) {
+      throw RangeError.value(sentencePause.inMilliseconds, 'sentencePause',
+          'must be within 0–60 s');
     }
   }
 }

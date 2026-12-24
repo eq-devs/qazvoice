@@ -26,10 +26,10 @@ void checkAudioFormat(int sampleRate, int channels) {
   }
 }
 
-/// 16-bit mono PCM → a WAV file in memory.
-Uint8List pcm16ToWav(Int16List pcm, int sampleRate, {int channels = 1}) {
-  final dataLen = pcm.lengthInBytes;
-  final b = ByteData(44 + dataLen);
+/// The 44-byte header of a 16-bit PCM WAV file that holds [dataBytes] of
+/// samples (4 GiB at most: 27 hours of the voice).
+Uint8List wavHeader(int dataBytes, int sampleRate, {int channels = 1}) {
+  final b = ByteData(44);
   void str(int o, String s) {
     for (var i = 0; i < s.length; i++) {
       b.setUint8(o + i, s.codeUnitAt(i));
@@ -37,7 +37,7 @@ Uint8List pcm16ToWav(Int16List pcm, int sampleRate, {int channels = 1}) {
   }
 
   str(0, 'RIFF');
-  b.setUint32(4, 36 + dataLen, Endian.little);
+  b.setUint32(4, 36 + dataBytes, Endian.little);
   str(8, 'WAVE');
   str(12, 'fmt ');
   b.setUint32(16, 16, Endian.little);
@@ -48,12 +48,15 @@ Uint8List pcm16ToWav(Int16List pcm, int sampleRate, {int channels = 1}) {
   b.setUint16(32, channels * 2, Endian.little);
   b.setUint16(34, 16, Endian.little);
   str(36, 'data');
-  b.setUint32(40, dataLen, Endian.little);
-  final out = b.buffer.asUint8List();
-  out.setRange(
-      44, 44 + dataLen, pcm.buffer.asUint8List(pcm.offsetInBytes, dataLen));
-  return out;
+  b.setUint32(40, dataBytes, Endian.little);
+  return b.buffer.asUint8List();
 }
+
+/// 16-bit PCM → a WAV file in memory.
+Uint8List pcm16ToWav(Int16List pcm, int sampleRate, {int channels = 1}) =>
+    Uint8List(44 + pcm.lengthInBytes)
+      ..setAll(0, wavHeader(pcm.lengthInBytes, sampleRate, channels: channels))
+      ..setAll(44, pcm16ToBytes(pcm));
 
 /// Loudness of [pcm] for meters: RMS mapped from −60…0 dBFS to 0…1.
 double pcmLevel(Int16List pcm) {

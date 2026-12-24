@@ -299,7 +299,23 @@ void main() {
 
     test('rejects bad arguments', () {
       expect(() => tts.synthesize('x', speaker: 9), throwsRangeError);
+      expect(() => tts.synthesize('x', speaker: -1), throwsRangeError);
       expect(() => tts.synthesize('x', speed: 3), throwsRangeError);
+      expect(() => tts.synthesize('x', speed: 0.49), throwsRangeError);
+      expect(() => tts.synthesize('x', speed: double.nan), throwsRangeError);
+      for (final pause in const [
+        Duration(microseconds: -1),
+        Duration(seconds: 60, microseconds: 1)
+      ]) {
+        expect(
+            () => tts.synthesize('x', sentencePause: pause), throwsRangeError);
+        expect(tts.speak('x', sentencePause: pause), throwsRangeError);
+        expect(tts.saveAudio('/nonexistent/x.wav', 'x', sentencePause: pause),
+            throwsRangeError);
+      }
+      // The limits themselves are taken.
+      tts.synthesize('x', speed: 0.5, sentencePause: Duration.zero);
+      tts.synthesize('x', speed: 2, sentencePause: const Duration(seconds: 60));
     });
 
     test('idle timeout releases the model, next call reloads', () async {
@@ -350,6 +366,54 @@ void main() {
       final m4a = await tts.saveAudio('${dir.path}/a.m4a', 'Сәлем.',
           format: QazAudioFormat.m4a);
       expect(await m4a.length(), greaterThan(0));
+      await dir.delete(recursive: true);
+    });
+
+    test('saveAudio writes what synthesizeAll gives, and nothing if it fails',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('qv');
+      const text = 'Бірінші сөйлем. Екінші сөйлем! Үшінші?';
+      const pause = Duration(milliseconds: 100);
+      final pcm =
+          await tts.synthesizeAll(text, speed: 1.3, sentencePause: pause);
+      final wav = await tts.saveAudio('${dir.path}/sub/a.wav', text,
+          speed: 1.3, sentencePause: pause);
+      expect(await wav.readAsBytes(), pcm16ToWav(pcm, 22050));
+      final m4a = await tts.saveAudio('${dir.path}/a.m4a', text,
+          speed: 1.3, sentencePause: pause, format: QazAudioFormat.m4a);
+      // The mock platform's "encoder" copies the PCM it was given.
+      expect(await m4a.readAsBytes(), pcm16ToBytes(pcm));
+      // Saving again replaces the file.
+      await tts.saveAudio(wav.path, 'Бір.');
+      expect(await wav.length(), lessThan(44 + pcm.lengthInBytes));
+      // No text: a WAV file without samples.
+      final empty = await tts.saveAudio('${dir.path}/empty.wav', '');
+      expect(await empty.readAsBytes(), pcm16ToWav(Int16List(0), 22050));
+      await tts.close();
+
+      // A synthesis that fails at the second sentence leaves no file and no
+      // part of one, and what was at the path before stays.
+      platform = MockQazPlatform(installed: {'tts-kk': 1});
+      QazVoice.useMock(platform: platform, tts: _FailingTts.new);
+      await QazVoice.init(fetchCatalog: false);
+      tts = await QazTts.open(cacheBytes: 0);
+      final before = await wav.readAsBytes();
+      for (final format in QazAudioFormat.values) {
+        await expectLater(tts.saveAudio(wav.path, text, format: format),
+            throwsA(isA<QazEngineError>()));
+        await expectLater(
+            tts.saveAudio('${dir.path}/new.${format.name}', text,
+                format: format),
+            throwsA(isA<QazEngineError>()));
+      }
+      expect(await wav.readAsBytes(), before);
+      expect(
+          dir
+              .listSync(recursive: true)
+              .whereType<File>()
+              .map((f) => f.path.substring(dir.path.length + 1)),
+          unorderedEquals(['sub/a.wav', 'a.m4a', 'empty.wav']));
+      expect(Directory(await platform.tempDir()).listSync(), isEmpty);
       await dir.delete(recursive: true);
     });
 
@@ -490,6 +554,35 @@ void main() {
       await dir.delete(recursive: true);
     });
 
+    test('pause and utterance length are kept within their limits', () async {
+      Future<Map<String, Object?>> config(
+          {Duration? minSilence, Duration? maxSegment}) async {
+        final backend = _ConfigStt();
+        platform = MockQazPlatform(installed: {'stt-kk': 1});
+        QazVoice.useMock(platform: platform, stt: () => backend);
+        await QazVoice.init(fetchCatalog: false);
+        final engine = await QazStt.open(
+            minSilence: minSilence, maxSegment: maxSegment, preload: true);
+        await engine.close();
+        return backend.config!;
+      }
+
+      var c = await config();
+      expect([c['min_silence_ms'], c['max_segment_ms']], [0, 0]);
+      c = await config(
+          minSilence: const Duration(milliseconds: 5),
+          maxSegment: const Duration(milliseconds: 5));
+      expect([c['min_silence_ms'], c['max_segment_ms']], [100, 1000]);
+      c = await config(
+          minSilence: const Duration(milliseconds: -5),
+          maxSegment: const Duration(hours: 1));
+      expect([c['min_silence_ms'], c['max_segment_ms']], [100, 60000]);
+      c = await config(
+          minSilence: const Duration(hours: 1),
+          maxSegment: const Duration(seconds: 30));
+      expect([c['min_silence_ms'], c['max_segment_ms']], [10000, 30000]);
+    });
+
     test('a file is read in pieces of whole frames, 4 MiB at most', () {
       expect(fileChunkBytes(16000, 1), 160000);
       expect(fileChunkBytes(48000, 2), 960000);
@@ -559,6 +652,28 @@ void main() {
       expect(() => stt.session(), throwsA(isA<QazEngineError>()));
     });
   });
+}
+
+/// A voice that fails at its second sentence.
+class _FailingTts extends MockTtsBackend {
+  int _calls = 0;
+
+  @override
+  Future<Int16List> synth(String piece, int speaker, double speed) {
+    if (++_calls % 2 == 0) throw const QazEngineError('no voice');
+    return super.synth(piece, speaker, speed);
+  }
+}
+
+/// A recognizer that keeps the configuration it was loaded with.
+class _ConfigStt extends MockSttBackend {
+  Map<String, Object?>? config;
+
+  @override
+  Future<Map<String, Object?>> load(Map<String, Object?> config) {
+    this.config = config;
+    return super.load(config);
+  }
 }
 
 /// A recognizer whose interim text takes [takes] to make, as on a slow

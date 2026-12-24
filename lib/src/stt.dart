@@ -96,8 +96,12 @@ class QazStt extends ModelEngine {
   /// * [latin] — output in the 2021 Latin alphabet.
   /// * [capitalize] — capitalize sentence starts (when [punctuation] is off).
   /// * [hotwords] — names/terms to snap near-misses onto.
-  /// * [minSilence] — pause that ends an utterance (default 600 ms).
-  /// * [maxSegment] — longest utterance before a forced cut (default 25 s).
+  /// * [minSilence] — pause that ends an utterance (default 600 ms; kept
+  ///   within 100 ms to 10 s).
+  /// * [maxSegment] — longest utterance (default 25 s; kept within 1 to
+  ///   60 s). Speech that goes on longer is cut at the quietest moment of the
+  ///   utterance's last 40% and continues as the next utterance.
+  /// * [threads] — 0 chooses by CPU count (2 to 4).
   static Future<QazStt> open({
     String model = modelId,
     bool punctuation = false,
@@ -132,8 +136,9 @@ class QazStt extends ModelEngine {
       'capitalize': capitalize,
       'hotwords': hotwords,
       'threads': t,
-      'min_silence_ms': minSilence?.inMilliseconds ?? 0,
-      'max_segment_ms': maxSegment?.inMilliseconds ?? 0,
+      // 0 = the engine's default. The engine keeps to the same limits.
+      'min_silence_ms': minSilence?.inMilliseconds.clamp(100, 10000) ?? 0,
+      'max_segment_ms': maxSegment?.inMilliseconds.clamp(1000, 60000) ?? 0,
     };
     final stt =
         QazStt._(internals.newStt(), config, punctuation, model, idleTimeout);
