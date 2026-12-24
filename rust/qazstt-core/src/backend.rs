@@ -675,9 +675,16 @@ pub mod fastconformer {
     /// same model file share one pre-packed weights container. Measured on the
     /// server (2 FastConformer engines) it saved nothing and cost 20–50 MB, so
     /// it is off by default; kept as a switch for other models and ORT versions.
+    ///
+    /// The weights are allocated outside the arena. ONNX Runtime packs most of
+    /// them into its own layout while loading and frees the originals; freed
+    /// into the arena, that space stays resident in pieces too small for any
+    /// run's buffers. Outside it they go back to the system: the recognizer
+    /// holds 214 MB instead of 333 MB once loaded, the punctuation model 125 MB
+    /// instead of 211 MB, at the same speed (`tests/memory_recognizer.rs`).
     pub(crate) fn cpu_session(path: &Path, threads: usize) -> Result<Session, BackendError> {
         let err = |e: ort::Error| BackendError::ModelLoad(format!("{}: {e}", path.display()));
-        let builder = cpu_builder(threads).map_err(err)?;
+        let builder = cpu_builder(threads).map_err(err)?.with_device_allocated_initializers().map_err(|e| err(e.into()))?;
         let mut builder = match shared_weights(path) {
             Some(w) => builder.with_prepacked_weights(&w).map_err(|e| err(e.into()))?,
             None => builder,
