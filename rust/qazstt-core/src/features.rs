@@ -27,6 +27,7 @@ const F_MAX: f64 = 8_000.0;
 pub struct MelExtractor {
     window: Vec<f32>,            // WIN_LENGTH, zero-padded to N_FFT when applied
     mel_fb: Vec<f32>,            // [N_MELS][N_FFT/2 + 1]
+    mel_band: Vec<std::ops::Range<usize>>, // per mel: the bins where its weights are not zero
     twiddle_re: Vec<f32>,        // N_FFT/2
     twiddle_im: Vec<f32>,
     bit_rev: Vec<usize>,         // N_FFT
@@ -47,6 +48,14 @@ impl MelExtractor {
             .collect();
 
         let mel_fb = slaney_mel_filterbank();
+        // A filter is a triangle a few bins wide: 2 of the 257 for the lowest, 17 for the highest.
+        let mel_band = mel_fb
+            .chunks_exact(N_FFT / 2 + 1)
+            .map(|row| {
+                let start = row.iter().position(|&w| w != 0.0).unwrap_or(0);
+                start..row.iter().rposition(|&w| w != 0.0).map_or(start, |last| last + 1)
+            })
+            .collect();
 
         let half = N_FFT / 2;
         let mut twiddle_re = Vec::with_capacity(half);
@@ -59,7 +68,7 @@ impl MelExtractor {
         let bits = N_FFT.trailing_zeros();
         let bit_rev = (0..N_FFT).map(|i| i.reverse_bits() >> (usize::BITS - bits)).collect();
 
-        Self { window, mel_fb, twiddle_re, twiddle_im, bit_rev }
+        Self { window, mel_fb, mel_band, twiddle_re, twiddle_im, bit_rev }
     }
 
     /// Number of frames NeMo/torch.stft produce for `n` samples with center=true.
@@ -112,12 +121,11 @@ impl MelExtractor {
             for k in 0..n_bins {
                 power[k] = re[k] * re[k] + im[k] * im[k];
             }
-            for m in 0..N_MELS {
-                let fb = &self.mel_fb[m * n_bins..(m + 1) * n_bins];
-                let mut acc = 0.0f32;
-                for k in 0..n_bins {
-                    acc += fb[k] * power[k];
-                }
+            for (m, band) in self.mel_band.iter().enumerate() {
+                // Outside its band a filter weighs nothing, and adding nothing
+                // leaves the sum as it is: the same number as over all the bins.
+                let fb = &self.mel_fb[m * n_bins..][band.clone()];
+                let acc = fb.iter().zip(&power[band.clone()]).fold(0.0f32, |acc, (w, p)| acc + w * p);
                 mel[m * n_frames + t] = (acc + LOG_ZERO_GUARD).ln();
             }
         }
@@ -293,6 +301,56 @@ mod tests {
             let row = &fb[m * n_bins..(m + 1) * n_bins];
             assert!(row.iter().all(|&v| v >= 0.0));
             assert!(row.iter().any(|&v| v > 0.0), "empty mel row {m}");
+        }
+    }
+
+    #[test]
+    fn a_band_holds_every_weight_of_its_filter() {
+        let ex = MelExtractor::new();
+        let n_bins = N_FFT / 2 + 1;
+        let mut held = 0;
+        for (m, band) in ex.mel_band.iter().enumerate() {
+            let row = &ex.mel_fb[m * n_bins..(m + 1) * n_bins];
+            assert!(row[..band.start].iter().chain(&row[band.end..]).all(|&w| w == 0.0), "mel {m} has a weight outside {band:?}");
+            assert!(!band.is_empty() && band.end <= n_bins, "mel {m}: {band:?}");
+            held += band.len();
+        }
+        // Each bin lies under two triangles at most.
+        assert!(held <= 2 * n_bins, "the bands hold {held} weights");
+    }
+
+    /// The features of a second of noise, summed bin by bin over every bin
+    /// (as the extractor did before it knew the bands), are the same bits.
+    #[test]
+    fn the_bands_give_the_features_of_the_whole_filters() {
+        let ex = MelExtractor::new();
+        let mut seed = 7u32;
+        let audio: Vec<f32> = (0..16_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 16_777_216.0 - 0.5
+            })
+            .collect();
+        let (got, frames, _) = ex.log_mel(&audio);
+
+        let n_bins = N_FFT / 2 + 1;
+        let mut x = vec![audio[0]];
+        x.extend(audio.windows(2).map(|w| w[1] - PREEMPH * w[0]));
+        let padded = reflect_pad(&x, N_FFT / 2);
+        let off = (N_FFT - WIN_LENGTH) / 2;
+        for t in [0, 1, frames / 2, frames - 1] {
+            let (mut re, mut im) = (vec![0.0f32; N_FFT], vec![0.0f32; N_FFT]);
+            for n in 0..WIN_LENGTH {
+                re[off + n] = padded.get(t * HOP_LENGTH + off + n).copied().unwrap_or(0.0) * ex.window[n];
+            }
+            ex.fft_in_place(&mut re, &mut im);
+            for m in 0..N_MELS {
+                let mut acc = 0.0f32;
+                for k in 0..n_bins {
+                    acc += ex.mel_fb[m * n_bins + k] * (re[k] * re[k] + im[k] * im[k]);
+                }
+                assert_eq!(got[m * frames + t].to_bits(), (acc + LOG_ZERO_GUARD).ln().to_bits(), "mel {m}, frame {t}");
+            }
         }
     }
 
