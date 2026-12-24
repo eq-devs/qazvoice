@@ -60,6 +60,23 @@ fn main() {
         }
         _ => usage(),
     }
+    leave();
+}
+
+/// On Android, ONNX Runtime 1.22 locks a mutex that is already destroyed when
+/// it cleans up at the end of a process that used it, and the system aborts
+/// the process after all its work ("Aborted", exit code 134). Leaving without
+/// that clean-up gives the tool its true exit code.
+fn leave() {
+    #[cfg(target_os = "android")]
+    {
+        use std::io::Write;
+        extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        let _ = std::io::stdout().flush();
+        unsafe { _exit(0) }
+    }
 }
 
 fn usage() -> ! {

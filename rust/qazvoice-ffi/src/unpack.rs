@@ -45,6 +45,10 @@ pub fn unzstd_file(src: &Path, dst: &Path, max_out: u64) -> Result<(u64, String)
 /// JNI entry for `kz.qazvoice.download.NativeUnpack.unzstd(src, dst, maxOut)`:
 /// returns `"<size> <sha256>"` or `"error: …"`. Uses the JNI function table
 /// directly (indices are fixed by the JNI spec), so no JNI crate is needed.
+///
+/// # Safety
+/// For the Java VM to call: `env` is the JNI environment of the calling
+/// thread, `src` and `dst` are `java.lang.String` references or null.
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub unsafe extern "system" fn Java_kz_qazvoice_download_NativeUnpack_unzstd(

@@ -312,6 +312,14 @@ Memory:
   it works in does not grow with the sentence (it would by 20 MB for every
   second of a run).
 
+Ending the app:
+
+- Android: a process that ends through `exit()` after a model was loaded
+  aborts in the clean-up of ONNX Runtime 1.22 (seen with the benchmark tool,
+  and with 0.0.6 as well), so an app that calls `exit()` itself would be
+  recorded as crashed. Apps that the system ends, the usual way, are not
+  affected.
+
 ## Testing your app
 
 `QazVoice.useMock()` swaps in fake engines and a fake platform: no native code,
