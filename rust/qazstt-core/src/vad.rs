@@ -125,6 +125,23 @@ impl Default for SegmenterConfig {
     }
 }
 
+impl SegmenterConfig {
+    /// The pause that closes an utterance can be set from 0.1 s to 10 s.
+    pub const MIN_SILENCE_MS: std::ops::RangeInclusive<u32> = 100..=10_000;
+    /// The cap on one utterance can be set from 1 s to 60 s. The recognizer
+    /// takes an utterance whole: its memory and time grow with the length
+    /// (6–8 MB a second of audio), and the audio is kept until it is cut.
+    pub const MAX_SEGMENT_MS: std::ops::RangeInclusive<u32> = 1_000..=60_000;
+
+    /// These settings with `min_silence_ms` and `max_segment_ms` brought
+    /// inside their ranges. A [`Segmenter`] works with the bounded settings.
+    pub fn bounded(mut self) -> Self {
+        self.min_silence_ms = self.min_silence_ms.clamp(*Self::MIN_SILENCE_MS.start(), *Self::MIN_SILENCE_MS.end());
+        self.max_segment_ms = self.max_segment_ms.clamp(*Self::MAX_SEGMENT_MS.start(), *Self::MAX_SEGMENT_MS.end());
+        self
+    }
+}
+
 /// A speech segment in engine-rate samples, with absolute offset in the stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
@@ -169,7 +186,7 @@ impl Segmenter {
 
     pub fn with_detector(cfg: SegmenterConfig, detector: Box<dyn SpeechDetector>) -> Self {
         Self {
-            cfg,
+            cfg: cfg.bounded(),
             detector,
             frame_buf: Vec::with_capacity(FRAME_LEN),
             pre_roll: std::collections::VecDeque::new(),
@@ -522,6 +539,29 @@ mod tests {
         for w in segs.windows(2) {
             assert_eq!(w[0].start_sample + w[0].samples.len() as u64, w[1].start_sample);
         }
+    }
+
+    /// The settings come from the app. An utterance cap of hours would let one
+    /// stretch of unbroken sound grow without end: the recognizer's memory and
+    /// time grow with the utterance, and the audio is kept until it is cut.
+    #[test]
+    fn settings_outside_their_range_are_brought_inside() {
+        let wild = SegmenterConfig { min_silence_ms: 0, max_segment_ms: u32::MAX, ..Default::default() }.bounded();
+        assert_eq!((wild.min_silence_ms, wild.max_segment_ms), (*SegmenterConfig::MIN_SILENCE_MS.start(), *SegmenterConfig::MAX_SEGMENT_MS.end()));
+        let tiny = SegmenterConfig { min_silence_ms: u32::MAX, max_segment_ms: 1, ..Default::default() }.bounded();
+        assert_eq!((tiny.min_silence_ms, tiny.max_segment_ms), (*SegmenterConfig::MIN_SILENCE_MS.end(), *SegmenterConfig::MAX_SEGMENT_MS.start()));
+        let usual = SegmenterConfig::default().bounded();
+        assert_eq!((usual.min_silence_ms, usual.max_segment_ms), (600, 25_000));
+
+        // 70 s of unbroken sound with a cap of hours: cut by the longest cap.
+        let mut seg = Segmenter::new(SegmenterConfig { max_segment_ms: u32::MAX, ..Default::default() });
+        let mut longest = 0;
+        for _ in 0..70 {
+            seg.push(&tone(1.0, 0.3));
+            longest = longest.max(seg.open_utterance().map_or(0, |(_, a)| a.len()));
+        }
+        assert!(!seg.take_ready().is_empty(), "70 s of sound and no utterance yet");
+        assert!(longest <= *SegmenterConfig::MAX_SEGMENT_MS.end() as usize * 16 + FRAME_LEN, "an utterance of {longest} samples was kept");
     }
 
     #[test]

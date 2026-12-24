@@ -60,6 +60,14 @@ impl Default for DecodeOptions {
     }
 }
 
+/// Most threads one model is given, whatever is asked for.
+pub const MAX_THREADS: usize = 64;
+
+/// The threads a model runs on when `asked` are asked for: 1 to [`MAX_THREADS`].
+pub fn session_threads(asked: usize) -> usize {
+    asked.clamp(1, MAX_THREADS)
+}
+
 pub trait Backend: Send {
     /// Transcribe one utterance of 16 kHz mono f32 audio.
     fn transcribe(&mut self, audio: &[f32], opts: &DecodeOptions) -> Result<Vec<RawSegment>, BackendError>;
@@ -597,7 +605,7 @@ pub mod fastconformer {
         // which onnxruntime < 1.23 rejects).
         let builder = Session::builder(env)?
             .with_optimization_level(GraphOptimizationLevel::All)?
-            .with_intra_threads(threads.max(1))?
+            .with_intra_threads(super::session_threads(threads))?
             .with_intra_op_spinning(SPIN.load(std::sync::atomic::Ordering::Relaxed))?;
         if !cpu_arena() {
             return Ok(builder.with_memory_pattern(false)?.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?);
@@ -898,6 +906,13 @@ pub mod fastconformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_gets_between_one_thread_and_the_most() {
+        assert_eq!(session_threads(0), 1);
+        assert_eq!(session_threads(4), 4);
+        assert_eq!(session_threads(1_000_000), MAX_THREADS);
+    }
 
     fn vocab() -> Vocab {
         // ids: 0 <unk>, 1 ▁сә, 2 лем, 3 ▁ә, 4 лем, 5 <blk>

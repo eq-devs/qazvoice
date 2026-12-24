@@ -96,8 +96,12 @@ class QazStt extends ModelEngine {
   /// * [latin] — output in the 2021 Latin alphabet.
   /// * [capitalize] — capitalize sentence starts (when [punctuation] is off).
   /// * [hotwords] — names/terms to snap near-misses onto.
-  /// * [minSilence] — pause that ends an utterance (default 600 ms).
-  /// * [maxSegment] — longest utterance before a forced cut (default 25 s).
+  /// * [minSilence] — pause that ends an utterance (default 600 ms; taken
+  ///   as 0.1 s if shorter and 10 s if longer).
+  /// * [maxSegment] — longest utterance before a forced cut (default 25 s;
+  ///   taken as 1 s if shorter and 60 s if longer: memory and time grow with
+  ///   the utterance).
+  /// * [threads] — threads for the model (default 2–4 by the device; at most 64).
   static Future<QazStt> open({
     String model = modelId,
     bool punctuation = false,

@@ -169,11 +169,12 @@ impl Engine {
 
     /// Build the pipeline around any backend (mock, custom, etc.).
     pub fn with_backend(backend: Box<dyn Backend>, cfg: EngineConfig) -> Self {
+        let segmenter = cfg.segmenter.bounded();
         Self {
             backend,
             decode: cfg.decode,
-            max_segment_ms: cfg.segmenter.max_segment_ms,
-            segmenter: Segmenter::new(cfg.segmenter),
+            max_segment_ms: segmenter.max_segment_ms,
+            segmenter: Segmenter::new(segmenter),
             hotwords: HotwordCorrector::new(cfg.hotwords.iter(), cfg.hotword_max_ratio, 4),
             script: cfg.script,
             numbers_to_digits: cfg.numbers_to_digits,
