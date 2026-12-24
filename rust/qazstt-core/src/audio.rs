@@ -72,10 +72,24 @@ impl PcmAudio {
     }
 }
 
-/// Sample rates and channel counts [`decode_wav`] accepts.
+/// Sample rates and channel counts [`decode_wav`] and [`crate::Engine::feed`]
+/// accept: what real recordings use.
 pub const MIN_RATE: u32 = 4_000;
 pub const MAX_RATE: u32 = 384_000;
 pub const MAX_CHANNELS: u16 = 8;
+
+/// Refuses a sample rate or channel count outside [`MIN_RATE`]..[`MAX_RATE`]
+/// and 1..[`MAX_CHANNELS`]. Audio at 1 Hz would be resampled to 16 000 times
+/// its length.
+pub fn check_format(rate: u32, channels: u16) -> Result<(), AudioError> {
+    if !(MIN_RATE..=MAX_RATE).contains(&rate) {
+        return Err(AudioError::UnsupportedFormat(format!("sample rate {rate} Hz (supported: {MIN_RATE}..{MAX_RATE})")));
+    }
+    if !(1..=MAX_CHANNELS).contains(&channels) {
+        return Err(AudioError::UnsupportedFormat(format!("{channels} channels (supported: 1..{MAX_CHANNELS})")));
+    }
+    Ok(())
+}
 
 /// Parse a RIFF/WAVE byte buffer. Supports PCM 8/16/24/32-bit integer and
 /// 32-bit IEEE float, 1–8 channels, 4–384 kHz. WAVE_FORMAT_EXTENSIBLE
@@ -124,15 +138,8 @@ pub fn decode_wav(bytes: &[u8]) -> Result<PcmAudio, AudioError> {
 
     let (tag, channels, rate, bits) = fmt.ok_or(AudioError::Truncated)?;
     let data = data.ok_or(AudioError::Truncated)?;
-    // A header can claim anything. Resampling from 1 Hz to 16 kHz would
-    // multiply the data 16 000 times, so only rates and channel counts that
-    // real recordings use are accepted.
-    if !(MIN_RATE..=MAX_RATE).contains(&rate) {
-        return Err(AudioError::UnsupportedFormat(format!("sample rate {rate} Hz (supported: {MIN_RATE}..{MAX_RATE})")));
-    }
-    if !(1..=MAX_CHANNELS).contains(&channels) {
-        return Err(AudioError::UnsupportedFormat(format!("{channels} channels (supported: 1..{MAX_CHANNELS})")));
-    }
+    // A header can claim anything.
+    check_format(rate, channels)?;
 
     let samples: Vec<f32> = match (tag, bits) {
         (1, 8) => data.iter().map(|&b| (b as f32 - 128.0) / 128.0).collect(),

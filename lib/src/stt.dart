@@ -391,7 +391,8 @@ class SttSession {
 
   bool get isClosed => _closed;
 
-  /// Pushes interleaved 16-bit PCM at any sample rate / channel count.
+  /// Pushes interleaved 16-bit PCM at 4–384 kHz in 1–8 channels. Another
+  /// format throws a [QazEngineError] of kind `audio`.
   Future<void> addPcm16(Int16List data,
       {int sampleRate = 16000, int channels = 1}) {
     _checkOpen();
@@ -399,7 +400,9 @@ class SttSession {
     return _enqueue(() => _stt._backend.feed16(data, sampleRate, channels));
   }
 
-  /// Pushes interleaved float PCM in [-1, 1].
+  /// Pushes interleaved float PCM in [-1, 1], in the formats of [addPcm16].
+  /// A value that is not a number is taken as silence; one outside the range
+  /// is held to it.
   Future<void> addFloat32(Float32List data,
       {int sampleRate = 16000, int channels = 1}) {
     _checkOpen();

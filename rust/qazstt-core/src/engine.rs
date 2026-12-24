@@ -199,7 +199,9 @@ impl Engine {
         self.vad_name
     }
 
-    /// Feed interleaved f32 PCM at any sample rate / channel count.
+    /// Feed interleaved f32 PCM at any sample rate from [`audio::MIN_RATE`] to
+    /// [`audio::MAX_RATE`], in 1 to [`audio::MAX_CHANNELS`] channels; another
+    /// format is refused ([`EngineError::Audio`]).
     /// Returns utterances that became final during this call.
     ///
     /// Samples that are not numbers are taken as silence and the rest is held
@@ -213,9 +215,7 @@ impl Engine {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
-        if channels == 0 || sample_rate == 0 {
-            return Err(EngineError::Config("sample_rate and channels must be > 0".into()));
-        }
+        audio::check_format(sample_rate, channels)?;
         let mono = audio::mix_to_mono(samples, channels);
         if sample_rate == TARGET_SAMPLE_RATE {
             self.resampler = None;
@@ -500,6 +500,23 @@ mod tests {
                 assert!(seen.lock().unwrap().iter().all(|v| v.abs() <= 1.0), "{bad} at {rate} Hz reached the model");
             }
         }
+    }
+
+    /// The engine takes the rates and channel counts the WAV reader takes and
+    /// refuses the rest. It used to take any: at 1 Hz every sample fed became
+    /// 16 000, so a second's worth of buffers asked for a gigabyte.
+    #[test]
+    fn a_format_no_recorder_gives_is_refused() {
+        let mut e = engine("сәлем", EngineConfig::new("unused"));
+        for (rate, channels) in [(0, 1), (1, 1), (3_999, 1), (384_001, 1), (u32::MAX, 1), (16_000, 0), (16_000, 9), (16_000, u16::MAX)] {
+            assert!(matches!(e.feed(&[0.1; 64], rate, channels), Err(EngineError::Audio(_))), "{rate} Hz, {channels} channels");
+            assert!(matches!(e.feed_i16(&[1; 64], rate, channels), Err(EngineError::Audio(_))), "{rate} Hz, {channels} channels");
+        }
+        for (rate, channels) in [(audio::MIN_RATE, 1), (audio::MAX_RATE, audio::MAX_CHANNELS), (16_000, 1), (48_000, 2)] {
+            assert!(e.feed(&[0.1; 64], rate, channels).is_ok(), "{rate} Hz, {channels} channels");
+        }
+        // Nothing to feed is nothing to refuse.
+        assert!(e.feed(&[], 1, 0).unwrap().is_empty());
     }
 
     #[test]
