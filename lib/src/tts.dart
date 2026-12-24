@@ -41,7 +41,9 @@ class TtsChunk {
   /// 0-based position in the stream.
   final int index;
 
-  /// The source sentence as written (several chunks may share one).
+  /// The source sentence as written (several chunks may share one). It has
+  /// at most 1,000 characters: a longer stretch with no sentence end in it
+  /// is read as several sentences.
   final String text;
 
   /// UTF-16 span of [text] in the input string (`input.substring(start, end)`).

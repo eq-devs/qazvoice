@@ -51,6 +51,18 @@ memory footprint of the process). A phone is still to be measured.
   it was reset. Samples that are not numbers count as silence.
 - Fixed: the level reported during `speak` drifted behind the audio, by up to
   23 ms for each chunk played (seconds by the end of a long text).
+- Fixed: with `numbersToDigits`, numbers said one after another were added
+  up: "нөл нөл жеті" gave "7" and "он бес он алтыншы" gave "31-шы". They are
+  written apart now: "0 0 7", "15 16-шы".
+- Fixed: a word within reach of two hotwords became the one given first, even
+  when it was the other one already. The closer one wins now.
+- Fixed: planning a text to read aloud took time with the square of its
+  length: 2.2 s for 200,000 characters and 42 s for a million on x86-64,
+  before the first sound. Now 0.04 s and 0.16 s.
+- Fixed: a long stretch with no sentence end (a list, a chat log) was kept
+  once for each piece of it, so 300,000 such characters took 2.2 GB. A
+  sentence in `TtsChunk.text` now has at most 1,000 characters, and a longer
+  stretch is read as several sentences: 14 MB.
 - `sentencePause` must be within 0–60 s (`RangeError` otherwise, as for
   `speed`).
 - iOS: model files are kept readable while the device is locked, also in apps

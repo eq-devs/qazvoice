@@ -294,6 +294,8 @@ Speech:
 
 - Text of any length is split into sentences, and a sentence longer than 200
   characters at its commas or spaces.
+- A sentence in `TtsChunk.text` has at most 1,000 characters. A longer
+  stretch with no sentence end in it is read as several sentences.
 - `speak` keeps at most 30 s of audio ahead of the playback position.
 - `synthesizeAll` returns the whole audio in memory (2.6 MB a minute);
   `synthesize` and `saveAudio` handle it sentence by sentence.
