@@ -247,6 +247,28 @@ Every error is a `QazException` subtype: `QazModelNotInstalled`,
 `QazInsufficientStorage`, `QazChecksumMismatch`, `QazNetworkError`,
 `QazUnsupportedDevice`, `QazPermissionDenied`, `QazCancelled` and `QazEngineError`.
 
+## Limits
+
+What the engines take, and what happens outside it.
+
+| what | limit | outside it |
+|---|---|---|
+| audio for `addPcm16` and `addFloat32` | 4–384 kHz, 1–8 channels | `QazEngineError` of kind `audio` |
+| a float sample | −1 to 1 | held to the range; one that is not a number is silence |
+| `minSilence` | 0.1–10 s (default 0.6 s) | the nearest end of the range |
+| `maxSegment` | 1–60 s (default 25 s) | the nearest end of the range |
+| `threads` | 1–64 (default 2–4, by the device) | the nearest end of the range |
+| interim results | from 0.3 s of speech | none before that |
+| hotwords | words of 4 letters or more | a shorter word stays as heard |
+| `speed` | 0.5–2 | `RangeError` |
+| `speaker` | an index of `tts.speakers` | `RangeError` |
+| the sentence in `TtsChunk.text` | 1,000 letters | a longer stretch with no sentence end is read as several |
+| one call of the voice | a sentence, cut at a comma after 200 letters and at a space after 300 | the text is cut for you |
+
+Memory in use grows with the work in hand, on top of the loaded model. The
+recognizer takes about 7 MB more for each second of the utterance it is hearing,
+which `maxSegment` bounds. The voice takes about 150 MB more for its longest piece.
+
 ## Testing your app
 
 `QazVoice.useMock()` swaps in fake engines and a fake platform: no native code,

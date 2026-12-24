@@ -1,3 +1,41 @@
+## Unreleased
+
+Measured on Linux x86-64 (4 cores, ONNX Runtime 1.22), not on phones yet. The
+Android and iOS libraries in the package have to be rebuilt for any of this
+(`tool/build_android.sh`, `tool/build_ios.sh`).
+
+- Less memory. A loaded recognizer holds 240 MB instead of 358 MB, and 357 MB
+  instead of 561 MB with punctuation. After an utterance it goes back to that;
+  it used to keep what the longest utterance had needed (435 MB after 10 s of
+  speech). The recognized text is the same.
+- The voice needs less than half the memory for a long sentence: 312 MB at the
+  peak of a 22 s sentence instead of 730 MB. It makes the audio of a long
+  sentence in runs of 5.9 s; the waveform is the same. A sentence longer than
+  one run takes about 5% more time; a shorter one takes what it took.
+- Files are transcribed faster when they are not at 16 kHz, which is nearly all
+  of them: a 73 s recording at 48 kHz takes 1.6 s instead of 2.6 s. Bringing
+  the audio to 16 kHz took 40% of the time and takes 1%; the samples are the
+  same to the last bit or two of a float, and the text is the same.
+- `speak` and `synthesize` start at once on a long text: preparing 200,000
+  letters took 2 s (a million: 36 s) and takes 0.03 s (0.16 s).
+- A long text with no sentence end in it (a list, a chat log in small letters)
+  no longer runs out of memory: 300,000 such letters took 2 GB to prepare and
+  take 14 MB. `TtsChunk.text` has at most 1,000 letters; a longer stretch is
+  read as several sentences, cut after a full stop, else after a comma or a line.
+- Numbers said one after another are written apart: "нөл нөл жеті" → "0 0 7"
+  (was "7"), "бір екі үш" → "1 2 3" (was "6"), "он бес он алтыншы" →
+  "15 16-шы" (was "31-шы").
+- When a heard word is within reach of two hotwords, the closer one wins. The
+  first in the list used to.
+- A float sample that is not a number (NaN, infinity) is taken as silence. It
+  used to cost the whole utterance it was in.
+- A WAV file with a chunk that claims 4 GB ends there. On 32-bit Android the
+  reader went round the same chunks for ever.
+- `QAZSTT_CPU_ARENA=0` works; every recognition and synthesis failed with it.
+- Limits that were only implied are checked, and listed in the README under
+  "Limits": audio at 4–384 kHz in 1–8 channels (`QazEngineError` of kind
+  `audio` otherwise), `minSilence` 0.1–10 s, `maxSegment` 1–60 s, 1–64 threads.
+
 ## 0.0.6
 
 - `QazTts.stop()` and cancelling a `synthesize` stream now stop the synthesis
