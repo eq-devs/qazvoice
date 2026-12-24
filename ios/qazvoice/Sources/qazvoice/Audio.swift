@@ -53,7 +53,7 @@ final class PcmPlayer {
   private var queuedFrames: AVAudioFramePosition = 0
   private var waiters: [() -> Void] = []
   private var finishCallback: (() -> Void)?
-  private var levels: [Float] = [] // per 512 frames
+  private var levels: [Float] = [] // peak of every 512 frames, counted from the first frame scheduled
   private var timer: DispatchSourceTimer?
   private var stopped = false
   private let maxQueued: AVAudioFramePosition
@@ -133,12 +133,13 @@ final class PcmPlayer {
       // The queue ran dry (synthesis was slower than playback): restart the clock here.
       timeOffset = raw - Int64(played)
     }
-    var i = 0
-    while i < n {
-      var peak: Float = 0
-      for j in stride(from: i, to: min(n, i + 512), by: 4) { peak = max(peak, abs(out[j])) }
-      levels.append(peak)
-      i += 512
+    // Blocks are counted over the whole stream, not per chunk: a chunk that
+    // ends inside a block shares it with the next one, so the level stays in
+    // step with the playback position.
+    for j in stride(from: 0, to: n, by: 4) {
+      let block = Int((scheduled + AVAudioFramePosition(j)) / 512)
+      let level = abs(out[j])
+      if block == levels.count { levels.append(level) } else if level > levels[block] { levels[block] = level }
     }
     scheduled += AVAudioFramePosition(n)
     queuedFrames += AVAudioFramePosition(n)

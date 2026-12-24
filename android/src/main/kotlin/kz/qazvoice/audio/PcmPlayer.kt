@@ -29,7 +29,7 @@ class PcmPlayer(
     private val lock = Object()
     private var queuedBytes = 0L
     private var writtenFrames = 0L
-    private val levels = ArrayList<Float>() // per 512-frame block
+    private val levels = ArrayList<Float>() // peak of every 512 frames, counted from the first frame written
     private val waiters = ArrayList<Pair<Long, () -> Unit>>() // (threshold bytes, callback)
     private var finishCallback: (() -> Unit)? = null
     private val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -116,19 +116,20 @@ class PcmPlayer(
                 val chunk = queue.poll(50, TimeUnit.MILLISECONDS)
                 if (chunk != null && chunk.isNotEmpty()) {
                     synchronized(lock) {
-                        var i = 0
-                        while (i < chunk.size - 1) {
-                            var peak = 0
-                            var j = i
-                            val end = minOf(chunk.size - 1, i + 1024)
-                            while (j < end) {
-                                val v = (chunk[j].toInt() and 0xff) or (chunk[j + 1].toInt() shl 8)
-                                val a = abs(v.toShort().toInt())
-                                if (a > peak) peak = a
-                                j += 8
+                        // Blocks are counted over the whole stream, not per chunk: a
+                        // chunk that ends inside a block shares it with the next one,
+                        // so the level stays in step with the playback position.
+                        var f = 0
+                        while (f < chunk.size / 2) {
+                            val v = (chunk[2 * f].toInt() and 0xff) or (chunk[2 * f + 1].toInt() shl 8)
+                            val level = abs(v.toShort().toInt()) / 32768f
+                            val block = ((writtenFrames + f) / 512).toInt()
+                            if (block == levels.size) {
+                                levels.add(level)
+                            } else if (level > levels[block]) {
+                                levels[block] = level
                             }
-                            levels += (peak / 32768f)
-                            i += 1024
+                            f += 4
                         }
                     }
                     var off = 0

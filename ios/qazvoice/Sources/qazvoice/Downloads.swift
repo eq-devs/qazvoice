@@ -113,6 +113,23 @@ final class ModelStore {
     var v = URLResourceValues()
     v.isExcludedFromBackup = true
     try? r.setResourceValues(v)
+    // Models installed by an earlier version of the plugin.
+    readableWhileLocked(root)
+    for u in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] { readableWhileLocked(u) }
+  }
+
+  /// The engine reads a loaded model's files through mapped memory, also
+  /// while the device is locked (speech in the background). An app can choose
+  /// "complete" data protection for all its files; a mapped read of such a
+  /// file on a locked device ends the app. The directory and the files in it
+  /// are therefore readable from the first unlock on, which is the system's
+  /// own default, and files created in the directory later get the same.
+  private func readableWhileLocked(_ dir: URL) {
+    let open: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+    try? fm.setAttributes(open, ofItemAtPath: dir.path)
+    for u in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+      try? fm.setAttributes(open, ofItemAtPath: u.path)
+    }
   }
 
   func modelDir(_ id: String) -> URL { root.appendingPathComponent(id, isDirectory: true) }
@@ -158,6 +175,7 @@ final class ModelStore {
                                "files": job.files.map { ["name": $0.name, "size": $0.size, "sha256": $0.sha256] }]
     let data = try JSONSerialization.data(withJSONObject: info)
     try data.write(to: target.appendingPathComponent("installed.json"), options: .atomic)
+    readableWhileLocked(target)
     try? fm.removeItem(at: old)
     try? fm.removeItem(at: staging)
   }
