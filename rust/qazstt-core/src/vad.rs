@@ -343,7 +343,6 @@ impl Segmenter {
 /// each frame gets the latest window's decision, with hysteresis (on at a
 /// speech probability of [`silero::THRESHOLD`], off 0.15 below it), as
 /// Silero's own iterator does.
-#[cfg(feature = "ort-backend")]
 pub mod silero {
     use super::SpeechDetector;
     use ort::session::Session;
@@ -586,7 +585,6 @@ mod tests {
 
     /// With the real models (`QAZVOICE_MODELS`): Silero hears the voice's
     /// speech and not silence.
-    #[cfg(feature = "ort-backend")]
     #[test]
     fn silero_finds_speech_not_silence() {
         let Some(dir) = std::env::var_os("QAZVOICE_MODELS").map(std::path::PathBuf::from) else { return eprintln!("QAZVOICE_MODELS not set; skipped") };

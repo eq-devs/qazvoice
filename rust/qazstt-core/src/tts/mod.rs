@@ -17,9 +17,7 @@
 
 pub mod g2p;
 pub mod text;
-#[cfg(feature = "ort-backend")]
 mod voice;
-#[cfg(feature = "ort-backend")]
 pub use voice::{PieceStream, Stopper, Voice};
 
 /// Per-request synthesis settings.

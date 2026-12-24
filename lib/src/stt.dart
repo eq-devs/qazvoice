@@ -411,7 +411,8 @@ class SttSession {
   }
 
   /// Pushes interleaved float PCM in [-1, 1], with the limits of [addPcm16].
-  /// Values that are not finite count as silence.
+  /// Values that are not numbers, or beyond any PCM range (2^31), count as
+  /// silence.
   Future<void> addFloat32(Float32List data,
       {int sampleRate = 16000, int channels = 1}) {
     _checkOpen();

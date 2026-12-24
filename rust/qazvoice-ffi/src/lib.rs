@@ -614,7 +614,7 @@ impl SttConfig {
         cfg.hotwords = self.hotwords.clone();
         cfg.hotword_max_ratio = HOTWORD_RATIO;
         if self.threads > 0 {
-            cfg.decode.threads = self.threads as usize;
+            cfg.threads = self.threads as usize;
         }
         if self.min_silence_ms > 0 {
             cfg.segmenter.min_silence_ms = self.min_silence_ms;
@@ -648,15 +648,7 @@ fn build_engine(cfg: EngineConfig, mock: Option<String>) -> Result<Engine, Value
     if let Some(text) = mock {
         return Ok(Engine::with_backend(Box::new(qazstt_core::MockBackend { text }), cfg));
     }
-    #[cfg(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static"))]
-    {
-        Engine::new(cfg).map_err(engine_err)
-    }
-    #[cfg(not(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static")))]
-    {
-        let _ = cfg;
-        Err(err_json("model", "built without ONNX Runtime"))
-    }
+    Engine::new(cfg).map_err(engine_err)
 }
 
 /// `config_json`: `{"model_path", "punct_model_path", "latin", "numbers_to_digits",
@@ -832,12 +824,9 @@ pub unsafe extern "C" fn qv_stt_free(h: *mut QvStt) {
 
 // ───────────────────────────── punctuation ─────────────────────────────
 
-#[cfg(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static"))]
 pub struct QvPunct {
     p: Mutex<qazstt_core::punct::Punctuator>,
 }
-#[cfg(not(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static")))]
-pub struct QvPunct;
 
 /// Loads the punctuation + true-casing model directory (`model.onnx`, `sp.model`, `config.yaml`).
 ///
@@ -852,26 +841,17 @@ pub unsafe extern "C" fn qv_punct_new(dir: *const c_char, threads: u32, err_out:
             return std::ptr::null_mut();
         }
     };
-    #[cfg(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static"))]
-    {
-        let r = catch_unwind(AssertUnwindSafe(|| qazstt_core::punct::Punctuator::load(Path::new(&dir), threads.clamp(1, 4) as usize)));
-        match r {
-            Ok(Ok(p)) => Box::into_raw(Box::new(QvPunct { p: Mutex::new(p) })),
-            Ok(Err(e)) => {
-                write_err(err_out, err_json(backend_kind(&e), &e));
-                std::ptr::null_mut()
-            }
-            Err(e) => {
-                write_err(err_out, err_json("panic", panic_msg(e)));
-                std::ptr::null_mut()
-            }
+    let r = catch_unwind(AssertUnwindSafe(|| qazstt_core::punct::Punctuator::load(Path::new(&dir), threads.clamp(1, 4) as usize)));
+    match r {
+        Ok(Ok(p)) => Box::into_raw(Box::new(QvPunct { p: Mutex::new(p) })),
+        Ok(Err(e)) => {
+            write_err(err_out, err_json(backend_kind(&e), &e));
+            std::ptr::null_mut()
         }
-    }
-    #[cfg(not(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static")))]
-    {
-        let _ = (dir, threads);
-        write_err(err_out, err_json("model", "built without ONNX Runtime"));
-        std::ptr::null_mut()
+        Err(e) => {
+            write_err(err_out, err_json("panic", panic_msg(e)));
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -888,25 +868,17 @@ pub unsafe extern "C" fn qv_punct_apply(h: *const QvPunct, text: *const c_char) 
         Ok(s) => s.to_string(),
         Err(e) => return out_json(err_json("argument", e)),
     };
-    #[cfg(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static"))]
-    {
-        guard_json(|| {
-            // The model expects lowercase-ish ASR text; keep existing capitals (names).
-            let cleaned = kazakh::clean(&input);
-            if cleaned.is_empty() {
-                return json!({"text": ""});
-            }
-            match lock(&(*h).p).apply(&cleaned) {
-                Ok(t) => json!({"text": text::tidy_punctuation(&cleaned, &t)}),
-                Err(e) => err_json("inference", e),
-            }
-        })
-    }
-    #[cfg(not(any(feature = "onnx", feature = "onnx-dynamic", feature = "onnx-static")))]
-    {
-        let _ = input;
-        out_json(err_json("model", "built without ONNX Runtime"))
-    }
+    guard_json(|| {
+        // The model expects lowercase-ish ASR text; keep existing capitals (names).
+        let cleaned = kazakh::clean(&input);
+        if cleaned.is_empty() {
+            return json!({"text": ""});
+        }
+        match lock(&(*h).p).apply(&cleaned) {
+            Ok(t) => json!({"text": text::tidy_punctuation(&cleaned, &t)}),
+            Err(e) => err_json("inference", e),
+        }
+    })
 }
 
 /// # Safety

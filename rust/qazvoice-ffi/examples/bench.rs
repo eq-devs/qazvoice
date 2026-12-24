@@ -13,7 +13,8 @@
 //! of the manifest to use), `punct=<dir>`, `partial=<ms>` (ask for interim text
 //! that often), `wav=<dir>` (keep the synthesized audio), `slow=<factor>`
 //! (imitate a slower device), `text=<text>`, `cold=1` (drop the model files
-//! from the system's file cache first; Linux and Android).
+//! from the system's file cache first; Linux and Android), `show=1` (print
+//! each recognized utterance with its start and end in milliseconds).
 //!
 //! A manifest has one JSON object per line: `{"text"}` to synthesize,
 //! `{"audio", "text"}` to recognize (`audio` a 16-bit WAV file).
@@ -255,7 +256,8 @@ impl Drop for Tts {
     }
 }
 
-struct Stt(*mut QvStt);
+/// The recognizer, and whether to print each final text with its times.
+struct Stt(*mut QvStt, bool);
 
 impl Stt {
     fn load(args: &Args, dir: &str, mut config: Value) -> Self {
@@ -271,12 +273,15 @@ impl Stt {
         let h = unsafe { qv_stt_new(c(&config.to_string()).as_ptr(), &mut err) };
         assert!(!h.is_null(), "{}", take(err));
         println!("recognizer: load={:.2}s threads={} {}", secs(t), config["threads"], take(unsafe { qv_stt_info(h) }));
-        Self(h)
+        Self(h, args.get("show", 0) == 1)
     }
 
-    fn finals(v: Value, out: &mut String) {
+    fn finals(&self, v: Value, out: &mut String) {
         assert!(v.get("error").is_none(), "{v}");
         for f in v["finals"].as_array().unwrap() {
+            if self.1 {
+                println!("{:>7}..{:<7} {}", f["start_ms"], f["end_ms"], f["text"].as_str().unwrap());
+            }
             out.push_str(f["text"].as_str().unwrap());
             out.push(' ');
         }
@@ -288,7 +293,7 @@ impl Stt {
     fn recognize(&self, pcm: &[i16], rate: u32, channels: u16, partial: u32) -> (String, f64) {
         let (mut out, mut interim, mut since) = (String::new(), 0f64, 0u32);
         for chunk in pcm.chunks(rate as usize / 10 * channels as usize) {
-            Self::finals(parsed(unsafe { qv_stt_feed_i16(self.0, chunk.as_ptr(), chunk.len(), rate, channels) }), &mut out);
+            self.finals(parsed(unsafe { qv_stt_feed_i16(self.0, chunk.as_ptr(), chunk.len(), rate, channels) }), &mut out);
             since += 100;
             if partial > 0 && since >= partial {
                 since = 0;
@@ -297,7 +302,7 @@ impl Stt {
                 interim += secs(t);
             }
         }
-        Self::finals(parsed(unsafe { qv_stt_finish(self.0) }), &mut out);
+        self.finals(parsed(unsafe { qv_stt_finish(self.0) }), &mut out);
         (out, interim)
     }
 }

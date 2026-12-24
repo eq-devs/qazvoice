@@ -160,18 +160,21 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum()
 }
 
-/// Largest magnitude a sample is taken with. Speech is within ±1; 16-bit
-/// values that were not scaled, up to ±32,768, are still recognized (the
-/// features are normalized), so they pass as they are. Beyond is clipped.
-pub const MAX_SAMPLE: f32 = 32_768.0;
+/// Largest magnitude that is a sample of something: speech is within ±1,
+/// and PCM passed as float without scaling reaches 2^15 (16-bit) or 2^31
+/// (32-bit); such audio is still recognized, because the features are
+/// normalized.
+pub const MAX_SAMPLE: f32 = 2_147_483_648.0;
 
-/// A sample as the engine takes it: finite and within ±[`MAX_SAMPLE`], so
-/// that every sum and square after this point is finite. The energy detector
-/// keeps a running noise floor: samples whose square is infinite made it
-/// infinite, and nothing after them was speech.
+/// A sample as the engine takes it: a value beyond ±[`MAX_SAMPLE`], or one
+/// that is not a number, is not audio and counts as silence. Every sum and
+/// square after this point is then finite. The energy detector keeps a
+/// running noise floor: samples whose square is infinite made it infinite,
+/// and nothing after them was speech.
 fn usable(x: f32) -> f32 {
-    if x.is_finite() {
-        x.clamp(-MAX_SAMPLE, MAX_SAMPLE)
+    // False for NaN and infinity too.
+    if x.abs() <= MAX_SAMPLE {
+        x
     } else {
         0.0
     }
@@ -182,7 +185,6 @@ fn usable(x: f32) -> f32 {
 pub fn mix_to_mono(samples: &[f32], channels: u16) -> std::borrow::Cow<'_, [f32]> {
     use std::borrow::Cow;
     if channels <= 1 {
-        // False for NaN and infinity too.
         if samples.iter().all(|x| x.abs() <= MAX_SAMPLE) {
             return Cow::Borrowed(samples);
         }
@@ -291,11 +293,11 @@ mod tests {
     }
 
     #[test]
-    fn samples_that_are_not_audio_become_silence_or_full_scale() {
-        let clean = [0.5, -1.0, 32_768.0, -32_768.0];
+    fn samples_that_are_not_audio_are_silence() {
+        let clean = [0.5, -1.0, 32_768.0, -MAX_SAMPLE];
         assert!(matches!(mix_to_mono(&clean, 1), std::borrow::Cow::Borrowed(_)));
-        let odd = [0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30, -0.25];
-        assert_eq!(*mix_to_mono(&odd, 1), [0.5, 0.0, 0.0, 0.0, MAX_SAMPLE, -MAX_SAMPLE, -0.25]);
+        let odd = [0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -3e9, -0.25];
+        assert_eq!(*mix_to_mono(&odd, 1), [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, -0.25]);
         // One bad channel does not take the other with it.
         assert_eq!(*mix_to_mono(&[0.5, f32::NAN, 0.25, f32::INFINITY], 2), [0.25, 0.125]);
     }

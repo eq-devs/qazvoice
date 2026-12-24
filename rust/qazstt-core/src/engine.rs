@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 
 use crate::audio::{self, MAX_CHANNELS, MAX_RATE, MIN_RATE, TARGET_SAMPLE_RATE};
-use crate::backend::{Backend, BackendError, DecodeOptions};
+use crate::backend::{Backend, BackendError};
 use crate::kazakh::{self, HotwordCorrector};
 use crate::vad::{Segment, Segmenter, SegmenterConfig};
 
@@ -28,7 +28,8 @@ pub enum Script {
 pub struct EngineConfig {
     /// Directory containing `encoder.onnx` + `tokens.txt`, or the path to the .onnx itself.
     pub model_path: PathBuf,
-    pub decode: DecodeOptions,
+    /// Threads of the acoustic model (the punctuation model gets 4 at most).
+    pub threads: usize,
     /// How the stream is cut into utterances. The detector is Silero when
     /// `silero_vad.onnx` sits next to the acoustic model, else signal energy.
     pub segmenter: SegmenterConfig,
@@ -49,7 +50,7 @@ impl EngineConfig {
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
         Self {
             model_path: model_path.into(),
-            decode: DecodeOptions::default(),
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
             segmenter: SegmenterConfig::default(),
             punct_model: None,
             script: Script::Cyrillic,
@@ -95,7 +96,6 @@ impl From<BackendError> for EngineError {
 
 pub struct Engine {
     backend: Box<dyn Backend>,
-    decode: DecodeOptions,
     segmenter: Segmenter,
     hotwords: HotwordCorrector,
     script: Script,
@@ -104,26 +104,22 @@ pub struct Engine {
     vad_name: &'static str,
     /// Keeps filter history between `feed` calls when the input is not 16 kHz.
     resampler: Option<audio::Resampler>,
-    #[cfg(feature = "ort-backend")]
     punct: Option<crate::punct::Punctuator>,
 }
 
 impl Engine {
-    /// Load the model and build the pipeline. Requires the `onnx` feature.
-    #[cfg(feature = "ort-backend")]
+    /// Load the model and build the pipeline.
     pub fn new(cfg: EngineConfig) -> Result<Self, EngineError> {
         if !cfg.model_path.exists() {
             return Err(EngineError::Config(format!("model not found: {}", cfg.model_path.display())));
         }
-        use crate::backend::fastconformer::{FastConformerCtc, FastConformerTdt, GigaAmCtc};
-        // A model directory with decoder_joint.onnx is the transducer (TDT) export;
-        // model.json naming GigaAM selects the GigaAM char-CTC backend (own features).
+        use crate::backend::fastconformer::{FastConformerTdt, GigaAmCtc};
+        // model.json naming GigaAM selects the GigaAM char-CTC backend (own
+        // features); every other model is the FastConformer transducer.
         let backend: Box<dyn Backend> = if GigaAmCtc::is_gigaam_model(&cfg.model_path) {
-            Box::new(GigaAmCtc::load(&cfg.model_path, cfg.decode.threads)?)
-        } else if FastConformerTdt::is_tdt_model(&cfg.model_path) {
-            Box::new(FastConformerTdt::load(&cfg.model_path, cfg.decode.threads)?)
+            Box::new(GigaAmCtc::load(&cfg.model_path, cfg.threads)?)
         } else {
-            Box::new(FastConformerCtc::load(&cfg.model_path, cfg.decode.threads)?)
+            Box::new(FastConformerTdt::load(&cfg.model_path, cfg.threads)?)
         };
         let dir = if cfg.model_path.is_dir() { cfg.model_path.clone() } else { cfg.model_path.parent().map(PathBuf::from).unwrap_or_default() };
         let silero = dir.join("silero_vad.onnx");
@@ -134,7 +130,7 @@ impl Engine {
             engine.vad_name = "silero";
         }
         if let Some(dir) = &cfg.punct_model {
-            engine.punct = Some(crate::punct::Punctuator::load(dir, cfg.decode.threads.min(4))?);
+            engine.punct = Some(crate::punct::Punctuator::load(dir, cfg.threads.min(4))?);
         }
         Ok(engine)
     }
@@ -143,7 +139,6 @@ impl Engine {
     pub fn with_backend(backend: Box<dyn Backend>, cfg: EngineConfig) -> Self {
         Self {
             backend,
-            decode: cfg.decode,
             segmenter: Segmenter::new(cfg.segmenter),
             hotwords: HotwordCorrector::new(cfg.hotwords.iter(), cfg.hotword_max_ratio, 4),
             script: cfg.script,
@@ -151,7 +146,6 @@ impl Engine {
             capitalize: cfg.capitalize,
             vad_name: "energy",
             resampler: None,
-            #[cfg(feature = "ort-backend")]
             punct: None,
         }
     }
@@ -178,9 +172,9 @@ impl Engine {
     /// within 1..=[`MAX_CHANNELS`], else the call fails with
     /// [`EngineError::Audio`] and the stream is as it was: the values usually
     /// come from a file header, which can hold anything. Samples of an
-    /// incomplete last frame are dropped. Samples that are not finite count
-    /// as silence and magnitudes over [`audio::MAX_SAMPLE`] are clipped, so
-    /// nothing in the audio can spoil the stream for what follows.
+    /// incomplete last frame are dropped. Samples that are not numbers or are
+    /// larger than [`audio::MAX_SAMPLE`] count as silence, so nothing in the
+    /// audio can spoil the stream for what follows.
     pub fn feed(&mut self, samples: &[f32], sample_rate: u32, channels: u16) -> Result<Vec<Transcript>, EngineError> {
         if !(MIN_RATE..=MAX_RATE).contains(&sample_rate) {
             return Err(EngineError::Audio(format!("sample rate {sample_rate} Hz (supported: {MIN_RATE} to {MAX_RATE})")));
@@ -240,15 +234,7 @@ impl Engine {
         let seg = Segment { start_sample: start, samples: audio.to_vec() };
         // Interim text skips the punctuation model: it is replaced within a second
         // or two, and that model would run again on every refresh.
-        let items = self.run_segments(vec![seg], true)?;
-        Ok(match (items.first(), items.last()) {
-            (Some(a), Some(b)) => Some(Transcript {
-                start_ms: a.start_ms,
-                end_ms: b.end_ms,
-                text: items.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" "),
-            }),
-            _ => None,
-        })
+        Ok(self.run_segments(vec![seg], true)?.pop())
     }
 
     /// Length of the utterance being spoken right now (speech started, no closing
@@ -273,13 +259,10 @@ impl Engine {
     fn run_segments(&mut self, segs: Vec<Segment>, interim: bool) -> Result<Vec<Transcript>, EngineError> {
         let mut out = Vec::new();
         for seg in segs {
-            let raws = self.backend.transcribe(&seg.samples, &self.decode)?;
-            let base_ms = seg.start_sample * 1000 / TARGET_SAMPLE_RATE as u64;
-            for r in raws {
-                let text = self.postprocess(&r.text, interim);
-                if text.is_empty() {
-                    continue;
-                }
+            let Some(r) = self.backend.transcribe(&seg.samples)? else { continue };
+            let text = self.postprocess(&r.text, interim);
+            if !text.is_empty() {
+                let base_ms = seg.start_sample * 1000 / TARGET_SAMPLE_RATE as u64;
                 out.push(Transcript { start_ms: base_ms + r.start_ms as u64, end_ms: base_ms + r.end_ms as u64, text });
             }
         }
@@ -288,10 +271,7 @@ impl Engine {
 
     /// Whether punctuation restoration is active.
     pub fn has_punctuation(&self) -> bool {
-        #[cfg(feature = "ort-backend")]
-        return self.punct.is_some();
-        #[cfg(not(feature = "ort-backend"))]
-        false
+        self.punct.is_some()
     }
 
     fn postprocess(&mut self, raw: &str, interim: bool) -> String {
@@ -305,7 +285,6 @@ impl Engine {
         if self.numbers_to_digits {
             t = kazakh::numbers_to_digits(&t);
         }
-        #[cfg(feature = "ort-backend")]
         if let Some(p) = self.punct.as_mut().filter(|_| !interim) {
             // On failure keep the unpunctuated text rather than losing the utterance.
             match p.apply(&t) {
@@ -313,12 +292,6 @@ impl Engine {
                 _ => t = kazakh::capitalize_sentences(&t),
             }
         } else if self.capitalize {
-            t = kazakh::capitalize_sentences(&t);
-        }
-        #[cfg(not(feature = "ort-backend"))]
-        let _ = interim;
-        #[cfg(not(feature = "ort-backend"))]
-        if self.capitalize {
             t = kazakh::capitalize_sentences(&t);
         }
         if self.script == Script::Latin {

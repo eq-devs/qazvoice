@@ -1,10 +1,10 @@
 //! Acoustic-model backends.
 //!
 //! The models run through ONNX Runtime (`ort` crate) in [`fastconformer`]:
-//! NVIDIA FastConformer-Hybrid (kk-ru) as a transducer (TDT) or with its CTC
-//! head, and GigaAM character CTC. Everything model-agnostic (greedy CTC and
-//! TDT decoding, token handling, timestamps) lives here in dependency-free
-//! Rust and is unit-tested without the runtime.
+//! NVIDIA FastConformer-Hybrid (kk-ru) as a transducer (TDT), and GigaAM
+//! character CTC. Everything model-agnostic (greedy CTC and TDT decoding,
+//! token handling, timestamps) lives here in plain Rust and is unit-tested
+//! without a model.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,8 @@ use crate::features::{MelExtractor, HOP_LENGTH, SAMPLE_RATE};
 pub const SUBSAMPLING: usize = 8;
 pub const FRAME_MS: u32 = (HOP_LENGTH * SUBSAMPLING * 1000 / SAMPLE_RATE) as u32; // 80
 
-/// One decoded piece of text with timestamps relative to the audio given to
-/// [`Backend::transcribe`].
+/// The text of one utterance, with the times of its first and last token
+/// relative to the audio given to [`Backend::transcribe`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawSegment {
     pub start_ms: u32,
@@ -40,27 +40,10 @@ impl fmt::Display for BackendError {
 }
 impl std::error::Error for BackendError {}
 
-/// Decoding options.
-#[derive(Debug, Clone)]
-pub struct DecodeOptions {
-    pub threads: usize,
-    /// Split the CTC output into separate segments on gaps of blank frames at
-    /// least this long (ms). 0 = never split (one segment per utterance).
-    pub split_on_blank_ms: u32,
-}
-
-impl Default for DecodeOptions {
-    fn default() -> Self {
-        Self {
-            threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8),
-            split_on_blank_ms: 0,
-        }
-    }
-}
-
 pub trait Backend: Send {
-    /// Transcribe one utterance of 16 kHz mono f32 audio.
-    fn transcribe(&mut self, audio: &[f32], opts: &DecodeOptions) -> Result<Vec<RawSegment>, BackendError>;
+    /// Transcribe one utterance of 16 kHz mono f32 audio. `None` when the
+    /// model heard no words in it.
+    fn transcribe(&mut self, audio: &[f32]) -> Result<Option<RawSegment>, BackendError>;
     fn name(&self) -> &'static str;
     /// Whether the model's weights are mapped from its file instead of copied
     /// into memory (see `runtime::Weights`).
@@ -69,15 +52,15 @@ pub trait Backend: Send {
     }
 }
 
-/// Returns a canned string for every segment — for tests and UI scaffolding.
+/// Returns a canned string for every utterance — for tests and UI scaffolding.
 pub struct MockBackend {
     pub text: String,
 }
 
 impl Backend for MockBackend {
-    fn transcribe(&mut self, audio: &[f32], _opts: &DecodeOptions) -> Result<Vec<RawSegment>, BackendError> {
+    fn transcribe(&mut self, audio: &[f32]) -> Result<Option<RawSegment>, BackendError> {
         let end_ms = (audio.len() as f32 / 16.0) as u32;
-        Ok(vec![RawSegment { start_ms: 0, end_ms, text: self.text.clone() }])
+        Ok(Some(RawSegment { start_ms: 0, end_ms, text: self.text.clone() }))
     }
     fn name(&self) -> &'static str {
         "mock"
@@ -177,76 +160,35 @@ impl Vocab {
     }
 }
 
-/// Greedy CTC decoding over `[T][V]` log-probabilities.
-/// Returns segments split on long blank gaps (see [`DecodeOptions::split_on_blank_ms`]).
-pub fn ctc_greedy_decode(logprobs: &[f32], n_frames: usize, vocab: &Vocab, opts: &DecodeOptions) -> Vec<RawSegment> {
-    ctc_greedy_decode_frames(logprobs, n_frames, vocab, opts, FRAME_MS)
-}
-
-/// [`ctc_greedy_decode`] for an encoder whose output frame is `frame_ms` long
-/// (FastConformer 80 ms, GigaAM 40 ms).
-pub fn ctc_greedy_decode_frames(logprobs: &[f32], n_frames: usize, vocab: &Vocab, opts: &DecodeOptions, frame_ms: u32) -> Vec<RawSegment> {
+/// Greedy CTC decoding over `[T][V]` log-probabilities of an encoder whose
+/// output frame is `frame_ms` long: the most likely token of each frame,
+/// repeats and blanks dropped.
+pub fn ctc_greedy_decode(logprobs: &[f32], n_frames: usize, vocab: &Vocab, frame_ms: u32) -> Option<RawSegment> {
     let v = vocab.len();
-    if n_frames == 0 || logprobs.len() < n_frames * v {
-        return Vec::new();
+    if logprobs.len() < n_frames * v {
+        return None;
     }
-    let split_frames = if opts.split_on_blank_ms == 0 { usize::MAX } else { (opts.split_on_blank_ms / frame_ms).max(1) as usize };
-
-    let mut segments = Vec::new();
-    let mut cur = String::new();
-    let mut cur_start: Option<usize> = None;
-    let mut cur_end = 0usize;
+    let mut text = String::new();
+    let (mut first, mut last) = (None, 0);
     let mut prev = vocab.blank_id;
-    let mut blank_run = 0usize;
-
-    let flush = |cur: &mut String, start: &mut Option<usize>, end: usize, out: &mut Vec<RawSegment>| {
-        if let Some(s) = *start {
-            let text = cur.trim().to_string();
-            if !text.is_empty() {
-                out.push(RawSegment {
-                    start_ms: (s as u32) * frame_ms,
-                    end_ms: ((end + 1) as u32) * frame_ms,
-                    text,
-                });
+    for (t, row) in logprobs.chunks_exact(v).take(n_frames).enumerate() {
+        let best = argmax(row);
+        if best != vocab.blank_id {
+            if best != prev {
+                append_piece(&mut text, vocab.piece(best));
             }
-        }
-        cur.clear();
-        *start = None;
-    };
-
-    for t in 0..n_frames {
-        let row = &logprobs[t * v..(t + 1) * v];
-        let mut best = 0usize;
-        let mut best_v = f32::MIN;
-        for (i, &p) in row.iter().enumerate() {
-            if p > best_v {
-                best_v = p;
-                best = i;
-            }
-        }
-        if best == vocab.blank_id {
-            blank_run += 1;
-            if blank_run >= split_frames && cur_start.is_some() {
-                flush(&mut cur, &mut cur_start, cur_end, &mut segments);
-            }
-            prev = best;
-            continue;
-        }
-        blank_run = 0;
-        if best != prev {
-            let piece = vocab.piece(best);
-            if cur_start.is_none() {
-                cur_start = Some(t);
-            }
-            cur_end = t;
-            append_piece(&mut cur, piece);
-        } else {
-            cur_end = t;
+            first.get_or_insert(t);
+            last = t;
         }
         prev = best;
     }
-    flush(&mut cur, &mut cur_start, cur_end, &mut segments);
-    segments
+    segment(&text, first?, last, frame_ms)
+}
+
+/// The decoded text between two encoder frames, `None` when it is empty.
+fn segment(text: &str, first: usize, last: usize, frame_ms: u32) -> Option<RawSegment> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| RawSegment { start_ms: first as u32 * frame_ms, end_ms: (last as u32 + 1) * frame_ms, text: text.to_string() })
 }
 
 fn append_piece(out: &mut String, piece: &str) {
@@ -277,8 +219,7 @@ pub trait TdtStep {
 /// Greedy TDT decoding, step for step as NeMo's `GreedyTDTInfer`: per frame, emit
 /// tokens until a non-zero duration moves time forward; a token updates the
 /// decoder state, a blank does not; after `max_symbols` steps on one frame, advance by one.
-/// `frames` yields the encoder output for frame `t`. Segments split like
-/// [`ctc_greedy_decode`] (on gaps ≥ `split_on_blank_ms` between tokens).
+/// `frame` yields the encoder output for frame `t`.
 pub fn tdt_greedy_decode<S: TdtStep>(
     n_frames: usize,
     frame: impl Fn(usize) -> Vec<f32>,
@@ -286,13 +227,14 @@ pub fn tdt_greedy_decode<S: TdtStep>(
     vocab: &Vocab,
     durations: &[usize],
     max_symbols: usize,
-    opts: &DecodeOptions,
-) -> Result<Vec<RawSegment>, BackendError> {
+) -> Result<Option<RawSegment>, BackendError> {
     let nd = durations.len();
     let blank = vocab.blank_id;
     let mut state = step.initial_state();
     let mut last = blank;
-    let mut tokens: Vec<(usize, usize)> = Vec::new(); // (token, frame)
+    let mut text = String::new();
+    // Frames of the first token that gave text and of the last token.
+    let (mut first, mut end) = (0, 0);
     let mut t = 0usize;
     while t < n_frames {
         let f = frame(t);
@@ -306,7 +248,11 @@ pub fn tdt_greedy_decode<S: TdtStep>(
             let k = argmax(tok_logits);
             let skip = durations[argmax(dur_logits)];
             if k != blank {
-                tokens.push((k, t));
+                if text.is_empty() {
+                    first = t;
+                }
+                append_piece(&mut text, vocab.piece(k));
+                end = t;
                 last = k;
                 state = next;
             }
@@ -321,161 +267,42 @@ pub fn tdt_greedy_decode<S: TdtStep>(
         }
     }
 
-    let split_frames = if opts.split_on_blank_ms == 0 { usize::MAX } else { (opts.split_on_blank_ms / FRAME_MS).max(1) as usize };
-    let mut segments = Vec::new();
-    let mut cur = String::new();
-    let (mut start, mut end) = (0usize, 0usize);
-    for (i, &(k, ft)) in tokens.iter().enumerate() {
-        if i > 0 && ft.saturating_sub(end) >= split_frames {
-            push_segment(&mut segments, &mut cur, start, end);
-        }
-        if cur.is_empty() {
-            start = ft;
-        }
-        end = ft;
-        append_piece(&mut cur, vocab.piece(k));
-    }
-    push_segment(&mut segments, &mut cur, start, end);
-    Ok(segments)
+    Ok(segment(&text, first, end, FRAME_MS))
 }
 
-fn push_segment(out: &mut Vec<RawSegment>, cur: &mut String, start: usize, end: usize) {
-    let text = cur.trim();
-    if !text.is_empty() {
-        out.push(RawSegment { start_ms: start as u32 * FRAME_MS, end_ms: (end as u32 + 1) * FRAME_MS, text: text.to_string() });
-    }
-    cur.clear();
-}
-
+/// Index of the first largest value; NaN is never the largest.
 fn argmax(v: &[f32]) -> usize {
-    let mut best = 0;
+    let (mut best, mut max) = (0, f32::NEG_INFINITY);
     for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
+        if x > max {
+            (best, max) = (i, x);
         }
     }
     best
 }
 
-/// Shared pre/post processing so any ONNX runtime wrapper only has to run the graph.
-pub struct CtcPipeline {
-    pub vocab: Vocab,
-    pub mel: MelExtractor,
-}
-
-impl CtcPipeline {
-    pub fn new(vocab: Vocab) -> Self {
-        Self { vocab, mel: MelExtractor::new() }
-    }
-
-    /// Features for the encoder: `[1, 80, T]` row-major, `T`, and the valid
-    /// length to feed as `length` (NeMo: `T - 1`, last frame masked).
-    pub fn features(&self, audio: &[f32]) -> (Vec<f32>, usize, usize) {
-        // The encoder's 8× subsampling needs a minimum length; pad very short input to 0.5 s.
-        let padded;
-        let a: &[f32] = if audio.len() < SAMPLE_RATE / 2 {
-            padded = { let mut p = audio.to_vec(); p.resize(SAMPLE_RATE / 2, 0.0); p };
-            &padded
-        } else {
-            audio
-        };
-        let (f, t) = self.mel.compute(a);
-        (f, t, MelExtractor::valid_frames(a.len()).min(t))
-    }
+/// Features for the FastConformer encoder: `[1, 80, T]` row-major, `T`, and
+/// the valid length to feed as `length` (NeMo: `T - 1`, last frame masked).
+fn encoder_features(mel: &MelExtractor, audio: &[f32]) -> (Vec<f32>, usize, usize) {
+    // The encoder's 8× subsampling needs a minimum length; pad very short input to 0.5 s.
+    let padded;
+    let a: &[f32] = if audio.len() < SAMPLE_RATE / 2 {
+        padded = { let mut p = audio.to_vec(); p.resize(SAMPLE_RATE / 2, 0.0); p };
+        &padded
+    } else {
+        audio
+    };
+    let (f, t) = mel.compute(a);
+    (f, t, MelExtractor::valid_frames(a.len()).min(t))
 }
 
 // ───────────────────────── ONNX Runtime backend ─────────────────────────
 
-#[cfg(feature = "ort-backend")]
 pub mod fastconformer {
     use super::*;
     use crate::runtime::{cpu_session, run_options, Tuning, Weights};
     use ort::session::Session;
     use ort::value::Tensor;
-
-    /// FastConformer CTC encoder (NeMo export) via ONNX Runtime.
-    ///
-    /// Expected graph: inputs `audio_signal` f32 `[B, 80, T]`, `length` i64 `[B]`;
-    /// output `logprobs` f32 `[B, T', V]` (NeMo's `model.export()` with
-    /// `decoder_type="ctc"` produces exactly this).
-    pub struct FastConformerCtc {
-        session: Session,
-        pipe: CtcPipeline,
-        input_signal: String,
-        input_length: Option<String>,
-        weights: Weights,
-    }
-
-    impl FastConformerCtc {
-        pub fn load(model_path: &Path, threads: usize) -> Result<Self, BackendError> {
-            let files = ModelFiles::locate(model_path)?;
-            let vocab = Vocab::load(&files.tokens)?;
-
-            let (session, weights) = cpu_session(&files.encoder, threads, Tuning::Memory)?;
-
-            let names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
-            let input_signal = names
-                .iter()
-                .find(|n| n.contains("signal") || n.contains("audio") || n.contains("input"))
-                .cloned()
-                .unwrap_or_else(|| names.first().cloned().unwrap_or_else(|| "audio_signal".into()));
-            let input_length = names.iter().find(|n| n.contains("length")).cloned();
-
-            Ok(Self { session, pipe: CtcPipeline::new(vocab), input_signal, input_length, weights })
-        }
-    }
-
-    impl Backend for FastConformerCtc {
-        fn transcribe(&mut self, audio: &[f32], opts: &DecodeOptions) -> Result<Vec<RawSegment>, BackendError> {
-            let (feat, t, valid) = self.pipe.features(audio);
-            let signal = Tensor::from_array(([1usize, crate::features::N_MELS, t], feat))
-                .map_err(|e| BackendError::Inference(e.to_string()))?;
-            let length = Tensor::from_array(([1usize], vec![valid as i64]))
-                .map_err(|e| BackendError::Inference(e.to_string()))?;
-
-            let outputs = if let Some(len_name) = &self.input_length {
-                self.session.run_with_options(ort::inputs![self.input_signal.as_str() => signal, len_name.as_str() => length], run_options())
-            } else {
-                self.session.run_with_options(ort::inputs![self.input_signal.as_str() => signal], run_options())
-            }
-            .map_err(|e| BackendError::Inference(e.to_string()))?;
-
-            // First output is logprobs [1, T', V]
-            let (shape, data) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| BackendError::Inference(e.to_string()))?;
-            let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-            if dims.len() != 3 {
-                return Err(BackendError::Inference(format!("unexpected logprobs shape {dims:?}")));
-            }
-            let (mut t_out, v) = (dims[1], dims[2]);
-            // Second output (if exported) is encoded_lengths [B]: decode only valid frames.
-            if outputs.len() > 1 {
-                if let Ok((_, lens)) = outputs[1].try_extract_tensor::<i64>() {
-                    if let Some(&l) = lens.first() {
-                        if l > 0 && (l as usize) < t_out {
-                            t_out = l as usize;
-                        }
-                    }
-                }
-            }
-            if v != self.pipe.vocab.len() {
-                return Err(BackendError::Inference(format!(
-                    "vocab size mismatch: model {v} vs tokens.txt {}",
-                    self.pipe.vocab.len()
-                )));
-            }
-            Ok(ctc_greedy_decode(&data[..t_out * v], t_out, &self.pipe.vocab, opts))
-        }
-
-        fn name(&self) -> &'static str {
-            "fastconformer-ctc/onnxruntime"
-        }
-
-        fn weights_mapped(&self) -> bool {
-            self.weights == Weights::Mapped
-        }
-    }
 
     /// FastConformer TDT (transducer) via ONNX Runtime: `encoder.onnx` (encoder
     /// only, `outputs [1, D, T']`) + `decoder_joint.onnx`, as exported by
@@ -484,7 +311,8 @@ pub mod fastconformer {
     pub struct FastConformerTdt {
         encoder: Session,
         joint: JointSession,
-        pipe: CtcPipeline,
+        vocab: Vocab,
+        mel: MelExtractor,
         durations: Vec<usize>,
         max_symbols: usize,
         weights: Weights,
@@ -531,12 +359,6 @@ pub mod fastconformer {
     }
 
     impl FastConformerTdt {
-        /// True if `model_path` (dir or encoder file) has a `decoder_joint.onnx` next to it.
-        pub fn is_tdt_model(model_path: &Path) -> bool {
-            let dir = if model_path.is_dir() { model_path } else { model_path.parent().unwrap_or(Path::new(".")) };
-            dir.join("decoder_joint.onnx").exists()
-        }
-
         pub fn load(model_path: &Path, threads: usize) -> Result<Self, BackendError> {
             let files = ModelFiles::locate(model_path)?;
             let dir = files.tokens.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -551,14 +373,14 @@ pub mod fastconformer {
             // encoder's runs. One thread: with more, its threads and the
             // encoder's wait for the same cores and nothing is gained (measured).
             let joint = JointSession { session: cpu_session(&dir.join("decoder_joint.onnx"), 1, Tuning::Speed)?.0, state_shape: [layers, 1, hidden] };
-            Ok(Self { encoder, joint, pipe: CtcPipeline::new(vocab), durations, max_symbols, weights })
+            Ok(Self { encoder, joint, vocab, mel: MelExtractor::new(), durations, max_symbols, weights })
         }
     }
 
     impl Backend for FastConformerTdt {
-        fn transcribe(&mut self, audio: &[f32], opts: &DecodeOptions) -> Result<Vec<RawSegment>, BackendError> {
+        fn transcribe(&mut self, audio: &[f32]) -> Result<Option<RawSegment>, BackendError> {
             let inf = |e: ort::Error| BackendError::Inference(e.to_string());
-            let (feat, t, valid) = self.pipe.features(audio);
+            let (feat, t, valid) = encoder_features(&self.mel, audio);
             let signal = Tensor::from_array(([1usize, crate::features::N_MELS, t], feat)).map_err(inf)?;
             let length = Tensor::from_array(([1usize], vec![valid as i64])).map_err(inf)?;
             let inputs = ort::inputs!["audio_signal" => signal, "length" => length];
@@ -575,7 +397,7 @@ pub mod fastconformer {
             // [1, D, T'] row-major: frame t is the strided column.
             let enc = enc.to_vec();
             drop(out);
-            tdt_greedy_decode(n, |ti| (0..d).map(|k| enc[k * t_out + ti]).collect(), &mut self.joint, &self.pipe.vocab, &self.durations, self.max_symbols, opts)
+            tdt_greedy_decode(n, |ti| (0..d).map(|k| enc[k * t_out + ti]).collect(), &mut self.joint, &self.vocab, &self.durations, self.max_symbols)
         }
 
         fn name(&self) -> &'static str {
@@ -621,7 +443,7 @@ pub mod fastconformer {
     }
 
     impl Backend for GigaAmCtc {
-        fn transcribe(&mut self, audio: &[f32], opts: &DecodeOptions) -> Result<Vec<RawSegment>, BackendError> {
+        fn transcribe(&mut self, audio: &[f32]) -> Result<Option<RawSegment>, BackendError> {
             let inf = |e: ort::Error| BackendError::Inference(e.to_string());
             // Subsampling needs a few frames; pad very short input to 0.5 s.
             let padded;
@@ -648,12 +470,11 @@ pub mod fastconformer {
                 true => out[1].try_extract_tensor::<i64>().ok().and_then(|(_, l)| l.first().copied()).map(|l| (l.max(0) as usize).min(t_out)).unwrap_or(t_out),
                 false => t_out,
             };
-            let mut segs = ctc_greedy_decode_frames(&data[..n * v], n, &self.vocab, opts, GIGAAM_FRAME_MS);
-            for s in &mut segs {
+            // Character tokens: a space is a token, and can repeat.
+            Ok(ctc_greedy_decode(&data[..n * v], n, &self.vocab, GIGAAM_FRAME_MS).map(|mut s| {
                 s.text = s.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            }
-            segs.retain(|s| !s.text.is_empty());
-            Ok(segs)
+                s
+            }))
         }
 
         fn name(&self) -> &'static str {
@@ -696,25 +517,23 @@ mod tests {
     #[test]
     fn greedy_ctc_collapses_repeats_and_blanks() {
         let v = vocab();
-        let ids = [5, 5, 1, 1, 5, 2, 2, 5, 5, 3, 4, 5];
+        let ids = [5, 5, 1, 1, 5, 2, 2, 5, 5, 5, 5, 5, 5, 3, 4, 5];
         let lp = logprobs_from_ids(&ids, v.len());
-        let segs = ctc_greedy_decode(&lp, ids.len(), &v, &DecodeOptions::default());
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].text, "сәлем әлем");
-        assert_eq!(segs[0].start_ms, 2 * FRAME_MS);
-        assert_eq!(segs[0].end_ms, 11 * FRAME_MS);
+        let seg = ctc_greedy_decode(&lp, ids.len(), &v, FRAME_MS).unwrap();
+        assert_eq!(seg.text, "сәлем әлем");
+        assert_eq!(seg.start_ms, 2 * FRAME_MS);
+        assert_eq!(seg.end_ms, 15 * FRAME_MS);
     }
 
     #[test]
-    fn greedy_ctc_splits_on_long_blank_gap() {
+    fn nothing_decoded_is_no_segment() {
         let v = vocab();
-        let ids = [1, 2, 5, 5, 5, 5, 5, 5, 5, 5, 3, 4];
-        let lp = logprobs_from_ids(&ids, v.len());
-        let opts = DecodeOptions { split_on_blank_ms: 5 * FRAME_MS, ..Default::default() };
-        let segs = ctc_greedy_decode(&lp, ids.len(), &v, &opts);
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].text, "сәлем");
-        assert_eq!(segs[1].text, "әлем");
+        // Only blanks, only a dropped token, no frames, fewer values than frames.
+        for ids in [vec![5, 5, 5], vec![0, 5], vec![]] {
+            let lp = logprobs_from_ids(&ids, v.len());
+            assert_eq!(ctc_greedy_decode(&lp, ids.len(), &v, FRAME_MS), None, "{ids:?}");
+        }
+        assert_eq!(ctc_greedy_decode(&logprobs_from_ids(&[1, 2], v.len()), 3, &v, FRAME_MS), None);
     }
 
     #[test]
@@ -724,16 +543,14 @@ mod tests {
         assert_eq!(v.blank_id, 6);
         let ids = [6, 1, 2, 2, 6, 3, 4, 5, 0, 0, 6, 2, 3, 4, 5, 6];
         let lp = logprobs_from_ids(&ids, v.len());
-        let segs = ctc_greedy_decode_frames(&lp, ids.len(), &v, &DecodeOptions::default(), 40);
-        assert_eq!(segs[0].text, "сәлем әлем");
-        assert_eq!((segs[0].start_ms, segs[0].end_ms), (40, 15 * 40));
+        let seg = ctc_greedy_decode(&lp, ids.len(), &v, 40).unwrap();
+        assert_eq!(seg.text, "сәлем әлем");
+        assert_eq!((seg.start_ms, seg.end_ms), (40, 15 * 40));
     }
 
     #[test]
-    fn pipeline_features_have_encoder_shape() {
-        let p = CtcPipeline::new(vocab());
-        let audio = vec![0.01f32; 16_000];
-        let (f, t, valid) = p.features(&audio);
+    fn encoder_features_have_encoder_shape() {
+        let (f, t, valid) = encoder_features(&MelExtractor::new(), &vec![0.01f32; 16_000]);
         assert_eq!(t, 101);
         assert_eq!(valid, 100);
         assert_eq!(f.len(), 80 * 101);
@@ -768,11 +585,10 @@ mod tests {
         let v = vocab();
         // durations [0, 1, 2]: frame 0: "▁сә" stay, "лем" +2 → frame 2: blank +1 → frame 3: "▁ә" +1 → end (4 frames)
         let mut s = Script { steps: vec![(1, 0), (2, 2), (5, 1), (3, 1)], i: 0, seen: vec![] };
-        let segs = tdt_greedy_decode(4, |t| vec![t as f32], &mut s, &v, &[0, 1, 2], 10, &DecodeOptions::default()).unwrap();
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].text, "сәлем ә");
+        let seg = tdt_greedy_decode(4, |t| vec![t as f32], &mut s, &v, &[0, 1, 2], 10).unwrap().unwrap();
+        assert_eq!(seg.text, "сәлем ә");
         assert_eq!(s.seen, vec![(0, 5, 0), (0, 1, 1), (2, 2, 2), (3, 2, 2)]);
-        assert_eq!((segs[0].start_ms, segs[0].end_ms), (0, 4 * FRAME_MS));
+        assert_eq!((seg.start_ms, seg.end_ms), (0, 4 * FRAME_MS));
     }
 
     #[test]
@@ -780,8 +596,8 @@ mod tests {
         let v = vocab();
         // Always blank with duration 0: must not loop forever.
         let mut s = Script { steps: vec![(5, 0); 100], i: 0, seen: vec![] };
-        let segs = tdt_greedy_decode(3, |t| vec![t as f32], &mut s, &v, &[0, 1, 2], 4, &DecodeOptions::default()).unwrap();
-        assert!(segs.is_empty());
+        let seg = tdt_greedy_decode(3, |t| vec![t as f32], &mut s, &v, &[0, 1, 2], 4).unwrap();
+        assert_eq!(seg, None);
         assert_eq!(s.seen.len(), 12);
     }
 }
