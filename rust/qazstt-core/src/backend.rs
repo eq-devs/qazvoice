@@ -184,6 +184,10 @@ impl Vocab {
         self.pieces.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
     pub fn piece(&self, id: usize) -> &str {
         self.pieces.get(id).map(String::as_str).unwrap_or("")
     }

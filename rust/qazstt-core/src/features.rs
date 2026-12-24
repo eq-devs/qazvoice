@@ -203,9 +203,9 @@ fn reflect_pad(x: &[f32], pad: usize) -> Vec<f32> {
     if n <= pad {
         // torch would raise here; the engine pads utterances to ≥ 1 s so this is
         // only reachable through direct calls. Zero-pad instead of panicking.
-        out.extend(std::iter::repeat(0.0).take(pad));
+        out.extend(std::iter::repeat_n(0.0, pad));
         out.extend_from_slice(x);
-        out.extend(std::iter::repeat(0.0).take(pad));
+        out.extend(std::iter::repeat_n(0.0, pad));
         return out;
     }
     for i in 0..pad {

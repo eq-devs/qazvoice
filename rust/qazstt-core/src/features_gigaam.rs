@@ -67,14 +67,14 @@ impl GigaMel {
             for n in 0..N_FFT {
                 frame[n] = s[n] * self.window[n];
             }
-            for k in 0..N_BINS {
+            for (k, p) in power.iter_mut().enumerate() {
                 let (c, sn) = (&self.cos[k * N_FFT..(k + 1) * N_FFT], &self.sin[k * N_FFT..(k + 1) * N_FFT]);
                 let (mut re, mut im) = (0.0f32, 0.0f32);
                 for n in 0..N_FFT {
                     re += frame[n] * c[n];
                     im += frame[n] * sn[n];
                 }
-                power[k] = re * re + im * im;
+                *p = re * re + im * im;
             }
             for m in 0..N_MELS {
                 let w = &self.fb[m * N_BINS..(m + 1) * N_BINS];

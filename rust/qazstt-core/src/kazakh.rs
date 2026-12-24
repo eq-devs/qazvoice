@@ -346,7 +346,7 @@ impl HotwordCorrector {
         }
         // Longer phrases first so multi-word matches win over single-word ones
         // (a stable sort: hotwords of one length keep the order they were given in).
-        entries.sort_by(|a, b| b.words.cmp(&a.words));
+        entries.sort_by_key(|e| std::cmp::Reverse(e.words));
         Self { entries, min_len }
     }
 

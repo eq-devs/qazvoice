@@ -144,7 +144,7 @@ const fn hex32(s: &str) -> [u8; 32] {
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if s.len() & 1 == 1 {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
@@ -962,7 +962,7 @@ mod tests {
             let h = qv_tts_new(c("/nonexistent/voice.onnx").as_ptr(), 1, &mut err);
             assert!(h.is_null());
             let v: Value = serde_json::from_str(&s(err)).unwrap();
-            assert!(v["error"].as_str().unwrap().len() > 0);
+            assert!(!v["error"].as_str().unwrap().is_empty());
             let mut err: *mut c_char = std::ptr::null_mut();
             let h = qv_stt_new(c(r#"{"model_path":"/nonexistent"}"#).as_ptr(), &mut err);
             assert!(h.is_null());

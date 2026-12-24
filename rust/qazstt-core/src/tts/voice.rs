@@ -317,7 +317,7 @@ impl Voice {
         let mut out = Vec::new();
         for ph in text::text_to_phonemes(text_in) {
             out.extend(self.synthesize_phonemes(&ph, opts)?);
-            out.extend(std::iter::repeat(0.0).take(self.pause_samples(opts)));
+            out.extend(std::iter::repeat_n(0.0, self.pause_samples(opts)));
         }
         Ok(out)
     }
