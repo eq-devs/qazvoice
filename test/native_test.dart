@@ -11,6 +11,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qazvoice/qazvoice.dart';
+import 'package:qazvoice/src/audio.dart';
 import 'package:qazvoice/src/backends.dart';
 import 'package:qazvoice/src/native/ffi.dart';
 
@@ -153,6 +154,72 @@ void main() {
       await dir.delete(recursive: true);
     }, timeout: const Timeout(Duration(minutes: 2)));
 
+    test('a file gives the same text whatever its channels, tail or size',
+        () async {
+      final tts = await QazTts.open(preload: true);
+      final pcm = await tts.synthesizeAll(
+          'Бүгін ауа райы жақсы. Біз саябаққа барамыз. Кешке қонақтар келеді.',
+          speaker: 1);
+      await tts.close();
+      final dir = await Directory.systemTemp.createTemp('qv');
+      final stt = await QazStt.open();
+      var n = 0;
+      Future<String> text(Uint8List wav) async {
+        final f = File('${dir.path}/${n++}.wav')..writeAsBytesSync(wav);
+        final progress = <double>[];
+        final r = await stt.transcribeFile(f.path, onProgress: progress.add);
+        expect(progress.last, 1.0);
+        for (var i = 1; i < progress.length; i++) {
+          expect(progress[i], greaterThanOrEqualTo(progress[i - 1]));
+        }
+        return r.map((x) => x.text).join(' ');
+      }
+
+      // The same sound on every channel mixes down to the same samples.
+      Uint8List channels(int count, {int rate = 22050}) {
+        final all = Int16List(pcm.length * count);
+        for (var i = 0; i < pcm.length; i++) {
+          all.fillRange(i * count, (i + 1) * count, pcm[i]);
+        }
+        return pcm16ToWav(all, rate, channels: count);
+      }
+
+      final mono = await text(channels(1));
+      // ignore: avoid_print
+      print('file: $mono');
+      expect(mono.toLowerCase(), contains('саябаққа'));
+      expect(await text(channels(2)), mono);
+      expect(await text(channels(8)), mono);
+      // Bytes of an incomplete last frame are not audio.
+      final cut = channels(2);
+      expect(await text(Uint8List.fromList([...cut, 1, 2, 3])), mono);
+      // A header may say nothing about the length, or too much.
+      final open = channels(1);
+      ByteData.sublistView(open).setUint32(40, 0, Endian.little);
+      expect(await text(open), mono);
+      ByteData.sublistView(open).setUint32(40, 0xFFFFFFF0, Endian.little);
+      expect(await text(open), mono);
+
+      // What the header says about rate and channels sizes nothing before it
+      // is checked.
+      final audio =
+          isA<QazEngineError>().having((e) => e.kind, 'kind', 'audio');
+      for (final rate in [0, 3999, 384001, 0xFFFFFFFF]) {
+        final bad = channels(1);
+        ByteData.sublistView(bad).setUint32(24, rate, Endian.little);
+        await expectLater(text(bad), throwsA(audio));
+      }
+      final wide = channels(1);
+      ByteData.sublistView(wide).setUint16(22, 9, Endian.little);
+      await expectLater(text(wide), throwsA(audio));
+      // The recognizer works as before after each refusal.
+      final s = stt.session();
+      await s.addPcm16(pcm, sampleRate: 22050);
+      expect((await s.finish()).map((x) => x.text).join(' '), mono);
+      await stt.close();
+      await dir.delete(recursive: true);
+    }, timeout: const Timeout(Duration(minutes: 2)));
+
     // Stopping a long sentence: before 0.0.6 the engine finished the sentence
     // (seconds) before it took the next request.
     test('stop in the middle of a long sentence frees the engine at once',
@@ -172,12 +239,14 @@ void main() {
       await tts.synthesizeAll('Сәлем.', speed: nextSpeed());
       final short = sw.elapsedMilliseconds;
       // ignore: avoid_print
-      print('long sentence ${full.length / 22050} s in $whole ms; short $short ms');
+      print(
+          'long sentence ${full.length / 22050} s in $whole ms; short $short ms');
       for (final lowLatency in [false, true]) {
         for (final at in [0.2, 0.5, 0.8]) {
           final s = nextSpeed();
-          final sub =
-              tts.synthesize(long, speed: s, lowLatency: lowLatency).listen(null);
+          final sub = tts
+              .synthesize(long, speed: s, lowLatency: lowLatency)
+              .listen(null);
           await Future<void>.delayed(
               Duration(milliseconds: (whole * at).round()));
           sw.reset();

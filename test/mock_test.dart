@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qazvoice/qazvoice.dart';
 import 'package:qazvoice/src/audio.dart';
 import 'package:qazvoice/src/backends.dart' show TtsCancellableBackend;
+import 'package:qazvoice/src/native/worker.dart' show fileChunkBytes;
 
 Future<T> waitFor<T>(Stream<T> s, bool Function(T) test,
         {Duration timeout = const Duration(seconds: 5)}) =>
@@ -191,7 +192,8 @@ void main() {
     await off.close();
   });
 
-  test('stop reaches the synthesis running in the engine; nothing partial is cached',
+  test(
+      'stop reaches the synthesis running in the engine; nothing partial is cached',
       () async {
     final backend = _StoppableTts();
     platform = MockQazPlatform(installed: {'tts-kk': 1});
@@ -401,6 +403,105 @@ void main() {
       expect(() => s.addPcm16(tone(0.1)), throwsStateError);
     });
 
+    test('interim text leaves the engine free two thirds of the time',
+        () async {
+      expect(SttSession.interimDelay(Duration.zero), SttSession.interimEvery);
+      expect(SttSession.interimDelay(const Duration(milliseconds: 100)),
+          const Duration(milliseconds: 600));
+      expect(SttSession.interimDelay(const Duration(milliseconds: 250)),
+          const Duration(milliseconds: 500));
+      expect(SttSession.interimDelay(const Duration(seconds: 2)),
+          const Duration(seconds: 4));
+
+      // A device that needs 400 ms for an interim text: asked every 700 ms,
+      // as before, it would have 300 ms in 700 for everything else.
+      final slow = _SlowInterimStt(const Duration(milliseconds: 400));
+      platform = MockQazPlatform(installed: {'stt-kk': 1});
+      QazVoice.useMock(platform: platform, stt: () => slow);
+      await QazVoice.init(fetchCatalog: false);
+      final engine = await QazStt.open();
+      final s = engine.session();
+      final interim = <SttResult>[];
+      s.results.where((r) => !r.isFinal).listen(interim.add);
+      await s.addPcm16(tone(1.0));
+      await until(() => slow.started.length >= 2,
+          timeout: const Duration(seconds: 10));
+      // Audio is taken while interim text is being made or waited for.
+      await s.addPcm16(tone(0.2));
+      final finals = await s.finish();
+      for (var i = 1; i < slow.started.length; i++) {
+        final took = slow.ended[i - 1] - slow.started[i - 1];
+        expect(slow.started[i] - slow.ended[i - 1],
+            greaterThanOrEqualTo(took * 2 - const Duration(milliseconds: 20)));
+      }
+      expect(interim, isNotEmpty);
+      expect(finals.single.text, 'Сәлем әлем');
+      // Nothing is asked of a finished session.
+      final asked = slow.started.length;
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      expect(slow.started.length, asked);
+      await engine.close();
+    });
+
+    test('audio that no recorder produces is refused at once', () async {
+      final s = stt.session();
+      final audio =
+          isA<QazEngineError>().having((e) => e.kind, 'kind', 'audio');
+      for (final (rate, channels) in [
+        (3999, 1),
+        (384001, 1),
+        (0, 1),
+        (-16000, 1),
+        (16000, 0),
+        (16000, 9),
+        (16000, -1),
+      ]) {
+        expect(
+            () => s.addPcm16(tone(0.1), sampleRate: rate, channels: channels),
+            throwsA(audio));
+        expect(
+            () => s.addFloat32(Float32List(160),
+                sampleRate: rate, channels: channels),
+            throwsA(audio));
+      }
+      // The limits themselves are taken.
+      await s.addPcm16(tone(0.1), sampleRate: 4000);
+      await s.addPcm16(tone(0.1), sampleRate: 384000, channels: 8);
+      await s.finish();
+
+      // A file header can claim anything.
+      final dir = await Directory.systemTemp.createTemp('qv');
+      final wav = pcm16ToWav(tone(1), 16000);
+      final b = ByteData.sublistView(wav);
+      Future<void> refused(void Function() damage) async {
+        damage();
+        final f = File('${dir.path}/bad.wav')..writeAsBytesSync(wav);
+        await expectLater(stt.transcribeFile(f.path), throwsA(audio));
+        b.setUint16(22, 1, Endian.little);
+        b.setUint32(24, 16000, Endian.little);
+      }
+
+      await refused(() => b.setUint32(24, 0xFFFFFFFF, Endian.little));
+      await refused(() => b.setUint32(24, 0, Endian.little));
+      await refused(() => b.setUint16(22, 0xFFFF, Endian.little));
+      // The engine is free again after each refusal.
+      final ok = File('${dir.path}/ok.wav')..writeAsBytesSync(wav);
+      expect((await stt.transcribeFile(ok.path)).single.text, 'Сәлем әлем');
+      await dir.delete(recursive: true);
+    });
+
+    test('a file is read in pieces of whole frames, 4 MiB at most', () {
+      expect(fileChunkBytes(16000, 1), 160000);
+      expect(fileChunkBytes(48000, 2), 960000);
+      for (final rate in [4000, 22050, 44100, 96000, 384000]) {
+        for (var channels = 1; channels <= 8; channels++) {
+          final n = fileChunkBytes(rate, channels);
+          expect(n, inInclusiveRange(channels * 2, 4 << 20));
+          expect(n % (channels * 2), 0);
+        }
+      }
+    });
+
     test('float input and resampling path', () async {
       final s = stt.session();
       final f = Float32List.fromList(List.generate(
@@ -458,6 +559,23 @@ void main() {
       expect(() => stt.session(), throwsA(isA<QazEngineError>()));
     });
   });
+}
+
+/// A recognizer whose interim text takes [takes] to make, as on a slow
+/// device or late in a long utterance.
+class _SlowInterimStt extends MockSttBackend {
+  _SlowInterimStt(this.takes);
+  final Duration takes;
+  final _clock = Stopwatch()..start();
+  final started = <Duration>[], ended = <Duration>[];
+
+  @override
+  Future<RawResult?> partial() async {
+    started.add(_clock.elapsed);
+    await Future<void>.delayed(takes);
+    ended.add(_clock.elapsed);
+    return super.partial();
+  }
 }
 
 class _CountingTts extends MockTtsBackend {

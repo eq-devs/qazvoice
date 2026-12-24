@@ -2,6 +2,30 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'errors.dart';
+
+/// Audio the recognizer takes: sample rates from [minSampleRate] to
+/// [maxSampleRate] Hz and 1 to [maxChannels] interleaved channels.
+const int minSampleRate = 4000;
+const int maxSampleRate = 384000;
+const int maxChannels = 8;
+
+/// Throws a [QazEngineError] of kind `audio` unless the recognizer takes
+/// audio of this sample rate and channel count. The values often come from a
+/// file header, which can hold any number, so they are checked before any
+/// buffer is sized by them. The engine checks the same limits again.
+void checkAudioFormat(int sampleRate, int channels) {
+  if (sampleRate < minSampleRate ||
+      sampleRate > maxSampleRate ||
+      channels < 1 ||
+      channels > maxChannels) {
+    throw QazEngineError(
+        'unsupported audio: $sampleRate Hz, $channels channels (supported: '
+        '$minSampleRate to $maxSampleRate Hz, 1 to $maxChannels channels)',
+        kind: 'audio');
+  }
+}
+
 /// 16-bit mono PCM → a WAV file in memory.
 Uint8List pcm16ToWav(Int16List pcm, int sampleRate, {int channels = 1}) {
   final dataLen = pcm.lengthInBytes;

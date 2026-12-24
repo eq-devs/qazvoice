@@ -297,6 +297,7 @@ class QazStt extends ModelEngine {
         }
 
         if (wav != null) {
+          checkAudioFormat(wav.sampleRate, wav.channels);
           final r = await _backend.transcribePcmFile(file.path,
               rate: wav.sampleRate,
               channels: wav.channels,
@@ -320,9 +321,12 @@ class QazStt extends ModelEngine {
           final info = await p.decode(file.path, tmp.path, token);
           await sub.cancel();
           if (cancelToken?.isCancelled ?? false) throw const QazCancelled();
+          final rate = (info['rate'] as num).toInt();
+          final channels = (info['channels'] as num).toInt();
+          checkAudioFormat(rate, channels);
           final r = await _backend.transcribePcmFile(tmp.path,
-              rate: (info['rate'] as num).toInt(),
-              channels: (info['channels'] as num).toInt(),
+              rate: rate,
+              channels: channels,
               onProgress: (f, finals) => report(f, finals, decodeShare),
               cancelToken: cancelToken);
           return done(r);
@@ -371,7 +375,10 @@ class SttSession {
   String _lastInterim = '';
   Future<void> _feeding = Future.value();
 
-  /// Interim and final results.
+  /// Interim and final results. A final result ends each utterance. While
+  /// someone speaks, interim text for the open utterance comes about every
+  /// 0.7 s when it has changed; a device that needs longer for it gets it
+  /// less often, so that it never holds up the audio or the final result.
   Stream<SttResult> get results => _results.stream;
 
   /// Speech start / end.
@@ -391,18 +398,24 @@ class SttSession {
 
   bool get isClosed => _closed;
 
-  /// Pushes interleaved 16-bit PCM at any sample rate / channel count.
+  /// Pushes interleaved 16-bit PCM: any sample rate from 4,000 to 384,000 Hz
+  /// and 1 to 8 channels, which are mixed to one. Other values throw a
+  /// [QazEngineError] of kind `audio`; a closed session throws a
+  /// [StateError]. Samples of an incomplete last frame are dropped.
   Future<void> addPcm16(Int16List data,
       {int sampleRate = 16000, int channels = 1}) {
     _checkOpen();
+    checkAudioFormat(sampleRate, channels);
     if (!_level.isClosed) _level.add(pcmLevel(data));
     return _enqueue(() => _stt._backend.feed16(data, sampleRate, channels));
   }
 
-  /// Pushes interleaved float PCM in [-1, 1].
+  /// Pushes interleaved float PCM in [-1, 1], with the limits of [addPcm16].
+  /// Values that are not finite count as silence.
   Future<void> addFloat32(Float32List data,
       {int sampleRate = 16000, int channels = 1}) {
     _checkOpen();
+    checkAudioFormat(sampleRate, channels);
     return _enqueue(() => _stt._backend.feed32(data, sampleRate, channels));
   }
 
@@ -425,8 +438,7 @@ class SttSession {
       if (_speaking) {
         _heardSpeech = true;
         _events.add(SttEvent.speechStart);
-        _partialTimer ??= Timer.periodic(
-            const Duration(milliseconds: 700), (_) => _partial());
+        _partialTimer ??= Timer(interimEvery, _partial);
       } else {
         _events.add(SttEvent.speechEnd);
         _partialTimer?.cancel();
@@ -443,21 +455,51 @@ class SttSession {
     if (!_results.isClosed) _results.add(r);
   }
 
+  /// Interim text is asked for this often while someone speaks, as long as
+  /// the device keeps up (see [interimDelay]).
+  @visibleForTesting
+  static const interimEvery = Duration(milliseconds: 700);
+
+  /// How long to wait before the next interim text, after one that took
+  /// [took] from the request to the answer. Interim text decodes the whole
+  /// utterance so far, which costs more the longer the utterance and the
+  /// slower the device, and the engine does one thing at a time: the wait is
+  /// at least twice [took], so interim text never has more than a third of
+  /// the engine, and audio and final text are not held up behind it. On a
+  /// device that keeps up, that is one interim text every [interimEvery].
+  @visibleForTesting
+  static Duration interimDelay(Duration took) {
+    final keepUp = took * 2;
+    final rest = interimEvery - took;
+    return keepUp > rest ? keepUp : rest;
+  }
+
   Future<void> _partial() async {
+    _partialTimer = null;
+    // Busy: the call still running sets the next timer when it is done.
     if (_partialBusy || !_speaking || _closed) return;
     _partialBusy = true;
     final u = _utterance;
+    final watch = Stopwatch()..start();
     try {
       final p = await _stt.use(() => _stt._backend.partial());
-      if (p == null || _closed || u != _utterance || !_speaking) return;
-      if (p.text == _lastInterim) return;
-      _lastInterim = p.text;
-      _results.add(SttResult(
-          text: p.text, isFinal: false, startMs: p.startMs, endMs: p.endMs));
+      if (p != null &&
+          !_closed &&
+          u == _utterance &&
+          _speaking &&
+          p.text != _lastInterim) {
+        _lastInterim = p.text;
+        _results.add(SttResult(
+            text: p.text, isFinal: false, startMs: p.startMs, endMs: p.endMs));
+      }
     } catch (e) {
       QazVoice.internals.log(QazLogLevel.warning, 'interim result failed: $e');
     } finally {
       _partialBusy = false;
+    }
+    // The utterance may have ended, and another begun, during the call.
+    if (_speaking && !_closed) {
+      _partialTimer ??= Timer(interimDelay(watch.elapsed), _partial);
     }
   }
 

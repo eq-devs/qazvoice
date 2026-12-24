@@ -6,8 +6,19 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import '../audio.dart';
 import '../errors.dart';
 import 'ffi.dart';
+
+/// Bytes of 16-bit PCM a file is read and recognized by at a time: 5 s of
+/// audio, so that progress moves and a cancel is noticed often, in whole
+/// frames, and at most 4 MiB however high the rate and the channel count.
+int fileChunkBytes(int rate, int channels) {
+  const most = 4 << 20;
+  final frame = channels * 2;
+  final fiveSeconds = rate * frame * 5;
+  return fiveSeconds <= most ? fiveSeconds : most - most % frame;
+}
 
 /// A background isolate that owns one native engine. Every model load,
 /// inference call and file read runs there, never on the UI isolate.
@@ -427,8 +438,10 @@ class _SttHandler extends _Handler {
             .takeJson(lib.sttFeedI16(_engine, p, pcm.length, rate, channels));
       });
 
-  /// Transcribes raw 16-bit little-endian PCM from a file, in chunks, with
-  /// progress, checking for cancellation between chunks.
+  /// Transcribes raw 16-bit little-endian PCM from a file, in pieces, with
+  /// progress, checking for cancellation between pieces. The file is read
+  /// straight into the one buffer the engine reads from, which holds
+  /// [fileChunkBytes] whatever the file's size and whatever its header says.
   Future<Object?> _file(Map a, _Ctx ctx) async {
     final path = a['path'] as String;
     final rate = a['rate'] as int;
@@ -436,7 +449,12 @@ class _SttHandler extends _Handler {
     final offset = a['offset'] as int;
     final length = a['length'] as int?;
     final engine = _engine;
+    checkAudioFormat(rate, channels);
+    final frame = channels * 2;
+    final chunk = fileChunkBytes(rate, channels);
     final raf = File(path).openSync();
+    final buffer = malloc<Int16>(chunk ~/ 2);
+    final bytes = buffer.cast<Uint8>().asTypedList(chunk);
     final finals = <Object?>[];
     lib.sttReset(engine);
     try {
@@ -444,26 +462,27 @@ class _SttHandler extends _Handler {
       final total = (end - offset).clamp(1, 1 << 62);
       var pos = offset;
       raf.setPositionSync(pos);
-      // ~5 s of audio per chunk: progress updates often, cancellation is quick.
-      final chunk = (rate * channels * 2 * 5) & ~1;
       var lastProgress = DateTime.now();
+      // Bytes of a frame that the last read cut, at the start of the buffer:
+      // a short read must not shift the samples that follow it.
+      var held = 0;
       while (pos < end) {
         ctx.checkCancelled();
-        final want = (end - pos).clamp(0, chunk);
-        final bytes = raf.readSync(want);
-        if (bytes.isEmpty) break;
-        pos += bytes.length;
-        final even = bytes.length & ~1;
-        final pcm = Int16List.view(
-            Uint8List.fromList(bytes.sublist(0, even)).buffer, 0, even ~/ 2);
-        final r = _feed16(pcm, rate, channels) as Map;
+        final want = (end - pos).clamp(0, chunk - held);
+        final got = raf.readIntoSync(bytes, held, held + want);
+        if (got <= 0) break;
+        pos += got;
+        final have = held + got;
+        final whole = have - have % frame;
+        final r = lib.takeJson(
+            lib.sttFeedI16(engine, buffer, whole ~/ 2, rate, channels)) as Map;
+        held = have - whole;
+        bytes.setRange(0, held, bytes, whole);
         finals.addAll(r['finals'] as List);
         final now = DateTime.now();
-        if (now.difference(lastProgress).inMilliseconds >= 200) {
+        if (now.difference(lastProgress).inMilliseconds >= 200 ||
+            (r['finals'] as List).isNotEmpty) {
           lastProgress = now;
-          ctx.progress(
-              {'fraction': (pos - offset) / total, 'finals': r['finals']});
-        } else if ((r['finals'] as List).isNotEmpty) {
           ctx.progress(
               {'fraction': (pos - offset) / total, 'finals': r['finals']});
         }
@@ -478,6 +497,7 @@ class _SttHandler extends _Handler {
       lib.sttReset(engine);
       rethrow;
     } finally {
+      malloc.free(buffer);
       raf.closeSync();
     }
   }
