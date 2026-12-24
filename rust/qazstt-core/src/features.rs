@@ -12,6 +12,11 @@
 //! Dependency-free: a radix-2 FFT is implemented here. Output layout is
 //! `[n_mels][n_frames]` flattened row-major, i.e. exactly the `audio_signal`
 //! tensor `[1, 80, T]` the encoder expects.
+//!
+//! The arithmetic of every output value is fixed (which numbers are added
+//! and multiplied, and in which order): faster code here must give the same
+//! bits, so the recognized text cannot depend on it. The tests hold it to a
+//! plain reference implementation.
 
 pub const SAMPLE_RATE: usize = 16_000;
 pub const N_FFT: usize = 512;
@@ -23,13 +28,20 @@ const LOG_ZERO_GUARD: f32 = 5.960_464_5e-8; // 2^-24
 const F_MIN: f64 = 0.0;
 const F_MAX: f64 = 8_000.0;
 
+const N_BINS: usize = N_FFT / 2 + 1;
+
 /// Precomputed window + mel filterbank. Build once, reuse for every utterance.
 pub struct MelExtractor {
-    window: Vec<f32>,            // WIN_LENGTH, zero-padded to N_FFT when applied
-    mel_fb: Vec<f32>,            // [N_MELS][N_FFT/2 + 1]
-    twiddle_re: Vec<f32>,        // N_FFT/2
-    twiddle_im: Vec<f32>,
-    bit_rev: Vec<usize>,         // N_FFT
+    /// [`WIN_LENGTH`] long, zero-padded to [`N_FFT`] when applied.
+    window: Vec<f32>,
+    /// Per mel band: its first FFT bin and its weights from there on (a
+    /// triangle; the other bins of the band weigh nothing).
+    bands: Vec<(usize, Vec<f32>)>,
+    /// FFT twiddle factors stage by stage: the stage with `half` butterflies
+    /// per block reads `[half - 1..2 * half - 1]`.
+    stage_re: Vec<f32>,
+    stage_im: Vec<f32>,
+    bit_rev: Vec<usize>,
 }
 
 impl Default for MelExtractor {
@@ -46,20 +58,29 @@ impl MelExtractor {
             .map(|v| v as f32)
             .collect();
 
-        let mel_fb = slaney_mel_filterbank();
+        let bands = slaney_mel_filterbank()
+            .chunks_exact(N_BINS)
+            .map(|row| {
+                let first = row.iter().position(|&w| w != 0.0).unwrap_or(0);
+                let end = row.iter().rposition(|&w| w != 0.0).map_or(first, |last| last + 1);
+                (first, row[first..end].to_vec())
+            })
+            .collect();
 
-        let half = N_FFT / 2;
-        let mut twiddle_re = Vec::with_capacity(half);
-        let mut twiddle_im = Vec::with_capacity(half);
-        for k in 0..half {
-            let a = -2.0 * std::f64::consts::PI * k as f64 / N_FFT as f64;
-            twiddle_re.push(a.cos() as f32);
-            twiddle_im.push(a.sin() as f32);
+        let (mut stage_re, mut stage_im) = (Vec::with_capacity(N_FFT - 1), Vec::with_capacity(N_FFT - 1));
+        let mut half = 1;
+        while half < N_FFT {
+            for k in 0..half {
+                let a = -std::f64::consts::PI * k as f64 / half as f64;
+                stage_re.push(a.cos() as f32);
+                stage_im.push(a.sin() as f32);
+            }
+            half *= 2;
         }
         let bits = N_FFT.trailing_zeros();
         let bit_rev = (0..N_FFT).map(|i| i.reverse_bits() >> (usize::BITS - bits)).collect();
 
-        Self { window, mel_fb, twiddle_re, twiddle_im, bit_rev }
+        Self { window, bands, stage_re, stage_im, bit_rev }
     }
 
     /// Number of frames NeMo/torch.stft produce for `n` samples with center=true.
@@ -90,34 +111,30 @@ impl MelExtractor {
         let pad = N_FFT / 2;
         let padded = reflect_pad(&x, pad);
         let n_frames = Self::n_frames(x.len());
-        let n_bins = N_FFT / 2 + 1;
 
         // 3. STFT → power → mel → log
         let mut mel = vec![0.0f32; N_MELS * n_frames];
-        let mut re = vec![0.0f32; N_FFT];
-        let mut im = vec![0.0f32; N_FFT];
-        let mut power = vec![0.0f32; n_bins];
+        let mut re = [0.0f32; N_FFT];
+        let mut im = [0.0f32; N_FFT];
+        let mut power = [0.0f32; N_BINS];
+        // torch pads the 400-sample window to 512 centred: offset (512-400)/2 = 56
+        let off = (N_FFT - WIN_LENGTH) / 2;
         for t in 0..n_frames {
-            let start = t * HOP_LENGTH;
-            re.iter_mut().for_each(|v| *v = 0.0);
-            im.iter_mut().for_each(|v| *v = 0.0);
-            // torch pads the 400-sample window to 512 centred: offset (512-400)/2 = 56
-            let off = (N_FFT - WIN_LENGTH) / 2;
-            for n in 0..WIN_LENGTH {
-                let idx = start + off + n;
-                let s = if idx < padded.len() { padded[idx] } else { 0.0 };
-                re[off + n] = s * self.window[n];
+            re.fill(0.0);
+            im.fill(0.0);
+            // Past the end of the signal (the last frame of a short one) is silence.
+            let frame = padded.get(t * HOP_LENGTH + off..).unwrap_or(&[]);
+            for ((out, s), w) in re[off..].iter_mut().zip(frame).zip(&self.window) {
+                *out = s * w;
             }
             self.fft_in_place(&mut re, &mut im);
-            for k in 0..n_bins {
-                power[k] = re[k] * re[k] + im[k] * im[k];
+            for ((p, r), i) in power.iter_mut().zip(&re).zip(&im) {
+                *p = r * r + i * i;
             }
-            for m in 0..N_MELS {
-                let fb = &self.mel_fb[m * n_bins..(m + 1) * n_bins];
-                let mut acc = 0.0f32;
-                for k in 0..n_bins {
-                    acc += fb[k] * power[k];
-                }
+            for (m, (first, weights)) in self.bands.iter().enumerate() {
+                // One sum, in bin order: the weights outside the band are
+                // zero and would add nothing.
+                let acc = weights.iter().zip(&power[*first..]).fold(0.0f32, |acc, (w, p)| acc + w * p);
                 mel[m * n_frames + t] = (acc + LOG_ZERO_GUARD).ln();
             }
         }
@@ -133,36 +150,32 @@ impl MelExtractor {
         n_samples / HOP_LENGTH
     }
 
-    fn fft_in_place(&self, re: &mut [f32], im: &mut [f32]) {
-        let n = N_FFT;
-        for i in 0..n {
-            let j = self.bit_rev[i];
+    /// Radix-2 FFT of [`N_FFT`] points. Each stage walks its blocks as six
+    /// separate slices (the two halves of `re` and `im`, the stage's
+    /// twiddles), so the compiler can do several butterflies per instruction.
+    fn fft_in_place(&self, re: &mut [f32; N_FFT], im: &mut [f32; N_FFT]) {
+        for (i, &j) in self.bit_rev.iter().enumerate() {
             if j > i {
                 re.swap(i, j);
                 im.swap(i, j);
             }
         }
-        let mut len = 2;
-        while len <= n {
-            let half = len / 2;
-            let step = n / len;
-            let mut i = 0;
-            while i < n {
-                for k in 0..half {
-                    let wr = self.twiddle_re[k * step];
-                    let wi = self.twiddle_im[k * step];
-                    let (ar, ai) = (re[i + k], im[i + k]);
-                    let (br, bi) = (re[i + k + half], im[i + k + half]);
-                    let tr = br * wr - bi * wi;
-                    let ti = br * wi + bi * wr;
-                    re[i + k] = ar + tr;
-                    im[i + k] = ai + ti;
-                    re[i + k + half] = ar - tr;
-                    im[i + k + half] = ai - ti;
+        let mut half = 1;
+        while half < N_FFT {
+            let (wr, wi) = (&self.stage_re[half - 1..2 * half - 1], &self.stage_im[half - 1..2 * half - 1]);
+            for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+                let (ar, br) = re.split_at_mut(half);
+                let (ai, bi) = im.split_at_mut(half);
+                for (((ar, br), (ai, bi)), (wr, wi)) in ar.iter_mut().zip(br).zip(ai.iter_mut().zip(bi)).zip(wr.iter().zip(wi)) {
+                    let tr = *br * wr - *bi * wi;
+                    let ti = *br * wi + *bi * wr;
+                    *br = *ar - tr;
+                    *bi = *ai - ti;
+                    *ar += tr;
+                    *ai += ti;
                 }
-                i += len;
             }
-            len <<= 1;
+            half *= 2;
         }
     }
 }
@@ -195,9 +208,9 @@ fn reflect_pad(x: &[f32], pad: usize) -> Vec<f32> {
     if n <= pad {
         // torch would raise here; the engine pads utterances to ≥ 1 s so this is
         // only reachable through direct calls. Zero-pad instead of panicking.
-        out.extend(std::iter::repeat(0.0).take(pad));
+        out.resize(pad, 0.0);
         out.extend_from_slice(x);
-        out.extend(std::iter::repeat(0.0).take(pad));
+        out.resize(pad + n + pad, 0.0);
         return out;
     }
     for i in 0..pad {
@@ -238,7 +251,7 @@ fn mel_to_hz(m: f64) -> f64 {
 
 /// `librosa.filters.mel(sr=16000, n_fft=512, n_mels=80, fmin=0, fmax=8000)` — htk=False, norm="slaney".
 fn slaney_mel_filterbank() -> Vec<f32> {
-    let n_bins = N_FFT / 2 + 1;
+    let n_bins = N_BINS;
     let fft_freqs: Vec<f64> = (0..n_bins).map(|k| k as f64 * SAMPLE_RATE as f64 / N_FFT as f64).collect();
     let m_min = hz_to_mel(F_MIN);
     let m_max = hz_to_mel(F_MAX);
@@ -288,20 +301,99 @@ mod tests {
     #[test]
     fn filterbank_rows_are_triangles_summing_sanely() {
         let fb = slaney_mel_filterbank();
-        let n_bins = N_FFT / 2 + 1;
+        let ex = MelExtractor::new();
         for m in 0..N_MELS {
-            let row = &fb[m * n_bins..(m + 1) * n_bins];
+            let row = &fb[m * N_BINS..(m + 1) * N_BINS];
             assert!(row.iter().all(|&v| v >= 0.0));
             assert!(row.iter().any(|&v| v > 0.0), "empty mel row {m}");
+            // The band kept for this row is the row without its zeros at either end.
+            let (first, weights) = &ex.bands[m];
+            assert!(row[..*first].iter().chain(&row[first + weights.len()..]).all(|&v| v == 0.0));
+            assert_eq!(&row[*first..first + weights.len()], weights.as_slice());
+            assert!(weights.len() < 30, "band {m} spans {} bins", weights.len());
+        }
+    }
+
+    /// The features as the module's header defines them, written plainly:
+    /// every band summed over all 257 bins, the textbook FFT loop.
+    fn reference_log_mel(audio: &[f32]) -> Vec<f32> {
+        let window: Vec<f32> = (0..WIN_LENGTH).map(|n| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / WIN_LENGTH as f64).cos()) as f32).collect();
+        let fb = slaney_mel_filterbank();
+        let twiddle: Vec<(f32, f32)> = (0..N_FFT / 2).map(|k| -2.0 * std::f64::consts::PI * k as f64 / N_FFT as f64).map(|a| (a.cos() as f32, a.sin() as f32)).collect();
+        let mut x = vec![audio[0]];
+        x.extend(audio.windows(2).map(|w| w[1] - PREEMPH * w[0]));
+        let padded = reflect_pad(&x, N_FFT / 2);
+        let n_frames = x.len() / HOP_LENGTH + 1;
+        let off = (N_FFT - WIN_LENGTH) / 2;
+        let mut mel = vec![0.0f32; N_MELS * n_frames];
+        for t in 0..n_frames {
+            let (mut re, mut im) = (vec![0.0f32; N_FFT], vec![0.0f32; N_FFT]);
+            for n in 0..WIN_LENGTH {
+                re[off + n] = padded.get(t * HOP_LENGTH + off + n).copied().unwrap_or(0.0) * window[n];
+            }
+            for i in 0..N_FFT {
+                let j = i.reverse_bits() >> (usize::BITS - N_FFT.trailing_zeros());
+                if j > i {
+                    re.swap(i, j);
+                    im.swap(i, j);
+                }
+            }
+            let mut len = 2;
+            while len <= N_FFT {
+                for i in (0..N_FFT).step_by(len) {
+                    for k in 0..len / 2 {
+                        let (wr, wi) = twiddle[k * (N_FFT / len)];
+                        let (a, b) = (i + k, i + k + len / 2);
+                        let (tr, ti) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                        (re[b], im[b]) = (re[a] - tr, im[a] - ti);
+                        (re[a], im[a]) = (re[a] + tr, im[a] + ti);
+                    }
+                }
+                len *= 2;
+            }
+            for m in 0..N_MELS {
+                let mut acc = 0.0f32;
+                for k in 0..N_BINS {
+                    acc += fb[m * N_BINS + k] * (re[k] * re[k] + im[k] * im[k]);
+                }
+                mel[m * n_frames + t] = (acc + LOG_ZERO_GUARD).ln();
+            }
+        }
+        mel
+    }
+
+    /// Speech-like test signal: a few moving tones and noise, repeatable.
+    fn signal(n: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        (0..n)
+            .map(|i| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = i as f32 / 16_000.0;
+                0.3 * (2.0 * std::f32::consts::PI * (180.0 + 40.0 * (3.0 * t).sin()) * t).sin()
+                    + 0.1 * (2.0 * std::f32::consts::PI * 2_300.0 * t).sin()
+                    + 0.02 * ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn features_are_bit_for_bit_those_of_the_plain_implementation() {
+        let ex = MelExtractor::new();
+        for (n, seed) in [(16_000, 1), (16_000 * 7 + 123, 2), (4_800, 3), (300, 4), (160, 5), (1, 6)] {
+            let audio = signal(n, seed);
+            let (fast, frames, _) = ex.log_mel(&audio);
+            let plain = reference_log_mel(&audio);
+            assert_eq!(frames, n / HOP_LENGTH + 1);
+            assert!(fast.iter().map(|v| v.to_bits()).eq(plain.iter().map(|v| v.to_bits())), "{n} samples: not the same bits");
         }
     }
 
     #[test]
     fn fft_matches_naive_dft() {
         let ex = MelExtractor::new();
-        let mut re: Vec<f32> = (0..N_FFT).map(|i| ((i * 7) % 13) as f32 / 13.0 - 0.5).collect();
-        let mut im = vec![0.0f32; N_FFT];
-        let input = re.clone();
+        let mut re: [f32; N_FFT] = std::array::from_fn(|i| ((i * 7) % 13) as f32 / 13.0 - 0.5);
+        let mut im = [0.0f32; N_FFT];
+        let input = re;
         ex.fft_in_place(&mut re, &mut im);
         for k in [0usize, 1, 5, 100, 255, 256] {
             let mut sr = 0.0f64;
