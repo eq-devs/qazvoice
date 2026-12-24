@@ -9,22 +9,28 @@
 //! ```
 //!
 //! No pre-emphasis, no padding, no per-feature normalization. `n_fft = 320` is not a power of
-//! two, so this uses a precomputed real DFT table (161 bins × 320 taps ≈ 5 M MAC per second of
-//! audio — negligible next to the encoder). Output layout `[n_mels][n_frames]`, i.e. the
-//! `features [1, 64, T]` tensor of the exported ONNX graph.
+//! two, so each bin is a sum over the frame with a table of cosines and sines. The frame is
+//! folded at its middle first: samples `n` and `320 - n` have the same cosine and opposite
+//! sines, so a bin takes two sums of 161 terms, not of 320. Output layout
+//! `[n_mels][n_frames]`, i.e. the `features [1, 64, T]` tensor of the exported ONNX graph.
 
+use crate::audio::dot;
 use crate::features::SAMPLE_RATE;
 
 pub const N_FFT: usize = 320;
 pub const HOP: usize = 160;
 pub const N_MELS: usize = 64;
 const N_BINS: usize = N_FFT / 2 + 1;
+const HALF: usize = N_FFT / 2;
+/// A folded frame is `HALF + 1` terms; rows end in zeros up to a multiple of 8 for [`dot`].
+const ROW: usize = 168;
 
 pub struct GigaMel {
     window: Vec<f32>,
-    cos: Vec<f32>, // [N_BINS][N_FFT]
+    cos: Vec<f32>, // [N_BINS][ROW]
     sin: Vec<f32>,
-    fb: Vec<f32>, // [N_MELS][N_BINS]
+    /// Each mel band's first bin and its weights from there to its last bin.
+    bands: Vec<(usize, Vec<f32>)>,
 }
 
 impl Default for GigaMel {
@@ -38,16 +44,24 @@ impl GigaMel {
         let tau = 2.0 * std::f64::consts::PI;
         // torch.hann_window(320, periodic=True)
         let window = (0..N_FFT).map(|n| (0.5 - 0.5 * (tau * n as f64 / N_FFT as f64).cos()) as f32).collect();
-        let mut cos = vec![0.0f32; N_BINS * N_FFT];
-        let mut sin = vec![0.0f32; N_BINS * N_FFT];
+        let mut cos = vec![0.0f32; N_BINS * ROW];
+        let mut sin = vec![0.0f32; N_BINS * ROW];
         for k in 0..N_BINS {
-            for n in 0..N_FFT {
+            for n in 0..=HALF {
                 let a = tau * ((k * n) % N_FFT) as f64 / N_FFT as f64;
-                cos[k * N_FFT + n] = a.cos() as f32;
-                sin[k * N_FFT + n] = a.sin() as f32;
+                cos[k * ROW + n] = a.cos() as f32;
+                sin[k * ROW + n] = a.sin() as f32;
             }
         }
-        Self { window, cos, sin, fb: htk_filterbank() }
+        let bands = htk_filterbank()
+            .chunks_exact(N_BINS)
+            .map(|row| {
+                let first = row.iter().position(|&w| w != 0.0).unwrap_or(0);
+                let end = row.iter().rposition(|&w| w != 0.0).map_or(first, |last| last + 1);
+                (first, row[first..end].to_vec())
+            })
+            .collect();
+        Self { window, cos, sin, bands }
     }
 
     /// Frames for `n` samples with center=False: `(n - n_fft) / hop + 1` (0 if shorter).
@@ -60,25 +74,27 @@ impl GigaMel {
     pub fn compute(&self, audio: &[f32]) -> (Vec<f32>, usize) {
         let t = Self::n_frames(audio.len());
         let mut out = vec![0.0f32; N_MELS * t];
-        let mut frame = [0.0f32; N_FFT];
+        // The windowed frame folded: sums and differences of samples n and N_FFT - n.
+        let mut sums = [0.0f32; ROW];
+        let mut diffs = [0.0f32; ROW];
         let mut power = [0.0f32; N_BINS];
+        let w = &self.window;
         for f in 0..t {
             let s = &audio[f * HOP..f * HOP + N_FFT];
-            for n in 0..N_FFT {
-                frame[n] = s[n] * self.window[n];
+            sums[0] = s[0] * w[0];
+            sums[HALF] = s[HALF] * w[HALF];
+            for n in 1..HALF {
+                let (a, b) = (s[n] * w[n], s[N_FFT - n] * w[N_FFT - n]);
+                sums[n] = a + b;
+                diffs[n] = a - b;
             }
-            for k in 0..N_BINS {
-                let (c, sn) = (&self.cos[k * N_FFT..(k + 1) * N_FFT], &self.sin[k * N_FFT..(k + 1) * N_FFT]);
-                let (mut re, mut im) = (0.0f32, 0.0f32);
-                for n in 0..N_FFT {
-                    re += frame[n] * c[n];
-                    im += frame[n] * sn[n];
-                }
-                power[k] = re * re + im * im;
+            for (k, p) in power.iter_mut().enumerate() {
+                let re = dot(&sums, &self.cos[k * ROW..(k + 1) * ROW]);
+                let im = dot(&diffs, &self.sin[k * ROW..(k + 1) * ROW]);
+                *p = re * re + im * im;
             }
-            for m in 0..N_MELS {
-                let w = &self.fb[m * N_BINS..(m + 1) * N_BINS];
-                let acc: f32 = w.iter().zip(power.iter()).map(|(a, b)| a * b).sum();
+            for (m, (first, weights)) in self.bands.iter().enumerate() {
+                let acc: f32 = weights.iter().zip(&power[*first..]).map(|(a, b)| a * b).sum();
                 out[m * t + f] = acc.clamp(1e-9, 1e9).ln();
             }
         }
@@ -124,21 +140,61 @@ mod tests {
         assert_eq!(GigaMel::n_frames(319), 0);
     }
 
-    #[test]
-    fn dft_matches_naive() {
-        let g = GigaMel::new();
-        let x: Vec<f32> = (0..N_FFT).map(|i| ((i * 7) % 13) as f32 / 13.0 - 0.5).collect();
-        for k in [0usize, 1, 17, 80, 160] {
-            let (mut re, mut im) = (0.0f64, 0.0f64);
-            for (n, &v) in x.iter().enumerate() {
-                let a = 2.0 * std::f64::consts::PI * (k * n) as f64 / N_FFT as f64;
-                re += v as f64 * a.cos();
-                im += v as f64 * a.sin();
+    /// The definition, in double precision: every bin a sum over the whole frame.
+    fn reference(audio: &[f32]) -> Vec<f64> {
+        let t = GigaMel::n_frames(audio.len());
+        let fb = htk_filterbank();
+        let tau = 2.0 * std::f64::consts::PI;
+        let mut out = vec![0.0f64; N_MELS * t];
+        for f in 0..t {
+            let power: Vec<f64> = (0..N_BINS)
+                .map(|k| {
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for n in 0..N_FFT {
+                        let x = audio[f * HOP + n] as f64 * (0.5 - 0.5 * (tau * n as f64 / N_FFT as f64).cos());
+                        let a = tau * (k * n) as f64 / N_FFT as f64;
+                        re += x * a.cos();
+                        im -= x * a.sin();
+                    }
+                    re * re + im * im
+                })
+                .collect();
+            for m in 0..N_MELS {
+                let acc: f64 = (0..N_BINS).map(|k| fb[m * N_BINS + k] as f64 * power[k]).sum();
+                out[m * t + f] = acc.clamp(1e-9, 1e9).ln();
             }
-            let r: f32 = (0..N_FFT).map(|n| x[n] * g.cos[k * N_FFT + n]).sum();
-            let i: f32 = (0..N_FFT).map(|n| x[n] * g.sin[k * N_FFT + n]).sum();
-            assert!((r as f64 - re).abs() < 1e-3 && (i as f64 - im).abs() < 1e-3);
         }
+        out
+    }
+
+    #[test]
+    fn features_are_those_of_the_definition() {
+        // Speech-like: three tones that drift, and noise.
+        let mut seed = 12345u32;
+        let audio: Vec<f32> = (0..N_FFT + HOP * 40)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = i as f32 / 16_000.0;
+                0.3 * (2.0 * std::f32::consts::PI * (180.0 + 400.0 * t) * t).sin()
+                    + 0.1 * (2.0 * std::f32::consts::PI * 2_300.0 * t).sin()
+                    + 0.05 * (2.0 * std::f32::consts::PI * 6_100.0 * t).sin()
+                    + ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02
+            })
+            .collect();
+        let (got, t) = GigaMel::new().compute(&audio);
+        assert_eq!(t, 41);
+        let want = reference(&audio);
+        let worst = got.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+        assert!(worst < 2e-4, "worst difference {worst}");
+    }
+
+    #[test]
+    fn silence_and_short_audio() {
+        let g = GigaMel::new();
+        assert_eq!(g.compute(&[0.1; N_FFT - 1]), (Vec::new(), 0));
+        let (f, t) = g.compute(&[0.0; N_FFT + HOP]);
+        assert_eq!(t, 2);
+        assert!(f.iter().all(|&v| v == (1e-9f32).ln()));
     }
 
     #[test]

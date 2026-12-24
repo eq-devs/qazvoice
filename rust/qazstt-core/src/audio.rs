@@ -146,9 +146,11 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Dot product of two [`TAPS`]-long slices, in eight running sums so the
-/// compiler can use vector instructions (a single sum must be added in order).
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+/// Dot product of two slices of one length, a multiple of 8, in eight running
+/// sums so the compiler can use vector instructions (a single sum must be
+/// added in order).
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert!(a.len() == b.len() && a.len().is_multiple_of(8));
     let mut sums = [0.0f32; 8];
     for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
         for i in 0..8 {
@@ -158,13 +160,36 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum()
 }
 
-/// Interleaved frames → mono by averaging channels (borrowing the input).
+/// Largest magnitude a sample is taken with. Speech is within ±1; 16-bit
+/// values that were not scaled, up to ±32,768, are still recognized (the
+/// features are normalized), so they pass as they are. Beyond is clipped.
+pub const MAX_SAMPLE: f32 = 32_768.0;
+
+/// A sample as the engine takes it: finite and within ±[`MAX_SAMPLE`], so
+/// that every sum and square after this point is finite. The energy detector
+/// keeps a running noise floor: samples whose square is infinite made it
+/// infinite, and nothing after them was speech.
+fn usable(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(-MAX_SAMPLE, MAX_SAMPLE)
+    } else {
+        0.0
+    }
+}
+
+/// Interleaved frames → mono by averaging channels, every sample made
+/// [`usable`]. Borrows the input when it is mono and nothing has to change.
 pub fn mix_to_mono(samples: &[f32], channels: u16) -> std::borrow::Cow<'_, [f32]> {
+    use std::borrow::Cow;
     if channels <= 1 {
-        return std::borrow::Cow::Borrowed(samples);
+        // False for NaN and infinity too.
+        if samples.iter().all(|x| x.abs() <= MAX_SAMPLE) {
+            return Cow::Borrowed(samples);
+        }
+        return Cow::Owned(samples.iter().map(|&x| usable(x)).collect());
     }
     let ch = channels as usize;
-    std::borrow::Cow::Owned(samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect())
+    Cow::Owned(samples.chunks_exact(ch).map(|f| f.iter().map(|&x| usable(x)).sum::<f32>() / ch as f32).collect())
 }
 
 #[cfg(test)]
@@ -263,6 +288,16 @@ mod tests {
         }
         out += r.flush().len();
         assert_eq!(out, 16_000 * 60);
+    }
+
+    #[test]
+    fn samples_that_are_not_audio_become_silence_or_full_scale() {
+        let clean = [0.5, -1.0, 32_768.0, -32_768.0];
+        assert!(matches!(mix_to_mono(&clean, 1), std::borrow::Cow::Borrowed(_)));
+        let odd = [0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30, -0.25];
+        assert_eq!(*mix_to_mono(&odd, 1), [0.5, 0.0, 0.0, 0.0, MAX_SAMPLE, -MAX_SAMPLE, -0.25]);
+        // One bad channel does not take the other with it.
+        assert_eq!(*mix_to_mono(&[0.5, f32::NAN, 0.25, f32::INFINITY], 2), [0.25, 0.125]);
     }
 
     #[test]

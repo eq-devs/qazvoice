@@ -73,12 +73,36 @@ fn tts_then_stt_round_trip() {
         for f in v["finals"].as_array().unwrap() {
             text_out.push_str(f["text"].as_str().unwrap());
         }
-        qv_stt_free(stt);
         eprintln!("transcript: {text_out}");
         let low = text_out.to_lowercase();
         for w in ["бүгін", "ауа", "райы", "саябаққа"] {
             assert!(low.contains(w), "missing {w} in {text_out}");
         }
+
+        // Audio that is not audio: a header's rate and channel count are
+        // refused by name, and samples that are not numbers are silence: the
+        // recognizer hears what follows as it heard it before.
+        for (rate, channels) in [(0u32, 1u16), (3_999, 1), (384_001, 1), (16_000, 0), (16_000, 9)] {
+            let v: Value = serde_json::from_str(&s(qv_stt_feed_i16(stt, pcm.as_ptr(), 2205, rate, channels))).unwrap();
+            assert_eq!(v["kind"], "audio", "{rate} Hz, {channels} channels: {v}");
+        }
+        let junk: Vec<f32> = (0..rate as usize).map(|i| [f32::NAN, f32::INFINITY, -1e30, f32::NEG_INFINITY][i % 4]).collect();
+        let v: Value = serde_json::from_str(&s(qv_stt_feed_f32(stt, junk.as_ptr(), junk.len(), rate, 1))).unwrap();
+        assert_eq!(v["finals"].as_array().map(Vec::len), Some(0), "{v}");
+        let mut again = String::new();
+        for chunk in pcm.chunks(2205) {
+            let v: Value = serde_json::from_str(&s(qv_stt_feed_i16(stt, chunk.as_ptr(), chunk.len(), rate, 1))).unwrap();
+            for f in v["finals"].as_array().unwrap() {
+                again.push_str(f["text"].as_str().unwrap());
+                again.push(' ');
+            }
+        }
+        let v: Value = serde_json::from_str(&s(qv_stt_finish(stt))).unwrap();
+        for f in v["finals"].as_array().unwrap() {
+            again.push_str(f["text"].as_str().unwrap());
+        }
+        assert_eq!(again, text_out);
+        qv_stt_free(stt);
     }
 }
 

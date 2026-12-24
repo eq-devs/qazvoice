@@ -10,9 +10,6 @@
 
 use std::collections::HashMap;
 
-/// Kazakh Cyrillic letters (lowercase). Used to decide whether a token is "a Kazakh word".
-pub const KAZAKH_LOWER: &str = "аәбвгғдеёжзийкқлмнңоөпрстуұүфхһцчшщъыіьэюя";
-
 /// Latin characters that commonly leak into Cyrillic output (OCR-style confusions,
 /// also produced by bilingual kk-ru models on code-switched speech). Mapped to the
 /// Cyrillic glyph they look like. Applied only inside otherwise-Cyrillic tokens.
@@ -335,7 +332,7 @@ impl HotwordCorrector {
             entries.push((toks, hw.to_string()));
         }
         // Longer phrases first so multi-word matches win over single-word ones.
-        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        entries.sort_by_key(|(toks, _)| std::cmp::Reverse(toks.len()));
         Self {
             entries,
             max_ratio,
@@ -575,7 +572,7 @@ fn compose_number(run: &[(u64, NumKind, String)]) -> Option<u64> {
             }
         }
     }
-    Some(total.checked_add(current)?)
+    total.checked_add(current)
 }
 
 #[cfg(test)]

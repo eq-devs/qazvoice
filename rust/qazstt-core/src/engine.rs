@@ -178,8 +178,9 @@ impl Engine {
     /// within 1..=[`MAX_CHANNELS`], else the call fails with
     /// [`EngineError::Audio`] and the stream is as it was: the values usually
     /// come from a file header, which can hold anything. Samples of an
-    /// incomplete last frame are dropped. Values that are not finite count as
-    /// silence.
+    /// incomplete last frame are dropped. Samples that are not finite count
+    /// as silence and magnitudes over [`audio::MAX_SAMPLE`] are clipped, so
+    /// nothing in the audio can spoil the stream for what follows.
     pub fn feed(&mut self, samples: &[f32], sample_rate: u32, channels: u16) -> Result<Vec<Transcript>, EngineError> {
         if !(MIN_RATE..=MAX_RATE).contains(&sample_rate) {
             return Err(EngineError::Audio(format!("sample rate {sample_rate} Hz (supported: {MIN_RATE} to {MAX_RATE})")));
@@ -213,7 +214,8 @@ impl Engine {
         self.feed(&f, sample_rate, channels)
     }
 
-    /// End of stream. Flushes the open utterance.
+    /// End of stream: the open utterance becomes final, and the stream state
+    /// is as new (time starts at 0, the speech detector has heard nothing).
     pub fn finish(&mut self) -> Result<Vec<Transcript>, EngineError> {
         if let Some(mut r) = self.resampler.take() {
             let rest = r.flush();
@@ -221,6 +223,7 @@ impl Engine {
         }
         let mut segs = self.segmenter.take_ready();
         segs.extend(self.segmenter.flush());
+        self.segmenter.reset();
         self.run_segments(segs, false)
     }
 
@@ -375,6 +378,23 @@ mod tests {
         out.extend(e.finish().unwrap());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "Qazaqstan");
+    }
+
+    /// Samples whose square is infinite made the noise floor infinite:
+    /// nothing after them was speech until the stream was reset.
+    #[test]
+    fn samples_that_are_not_audio_do_not_deafen_the_stream() {
+        for junk in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e30, f32::MAX] {
+            let mut e = engine("сәлем", EngineConfig::new("unused"));
+            let mut out = e.feed(&vec![junk; 8_000], 16_000, 1).unwrap();
+            out.extend(e.feed(&vec![0.0; 16_000], 16_000, 1).unwrap());
+            out.extend(e.feed(&tone(1.0), 16_000, 1).unwrap());
+            out.extend(e.feed(&vec![0.0; 16_000], 16_000, 1).unwrap());
+            out.extend(e.finish().unwrap());
+            assert_eq!(out.len(), 1, "after {junk}: {out:?}");
+            assert_eq!(out[0].text, "Сәлем");
+            assert!((1_250..=1_600).contains(&out[0].start_ms), "{junk}: {}", out[0].start_ms);
+        }
     }
 
     /// A file header can claim any rate and channel count: outside the

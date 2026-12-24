@@ -143,7 +143,7 @@ const fn hex32(s: &str) -> [u8; 32] {
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
@@ -375,7 +375,7 @@ pub unsafe extern "C" fn qv_tts_synthesize(
         if ph.is_empty() {
             return Ok(Vec::new());
         }
-        let opts = tts::SynthOptions { speaker: Some(speaker as usize), speed, ..Default::default() };
+        let opts = tts::SynthOptions { speaker: Some(speaker as usize), speed };
         let mut voice = lock(&t.voice);
         t.stopper.begin(request);
         voice.synthesize_phonemes(&ph, &opts)
@@ -447,7 +447,7 @@ pub unsafe extern "C" fn qv_tts_stream_begin(
         if ph.is_empty() {
             return Ok(None);
         }
-        let opts = tts::SynthOptions { speaker: Some(speaker as usize), speed, ..Default::default() };
+        let opts = tts::SynthOptions { speaker: Some(speaker as usize), speed };
         let mut voice = lock(&t.voice);
         t.stopper.begin(request);
         voice.stream(&ph, &opts, if next_ratio.is_finite() { next_ratio } else { 0.0 }).map(Some)
@@ -764,10 +764,7 @@ pub unsafe extern "C" fn qv_stt_finish(h: *const QvStt) -> *mut c_char {
         return out_json(err_json("argument", "null handle"));
     }
     guard_json(|| {
-        let mut e = lock(&(*h).engine);
-        let r = e.finish();
-        e.reset();
-        match r {
+        match lock(&(*h).engine).finish() {
             Ok(v) => json!({"finals": items(v), "speaking": false}),
             Err(err) => engine_err(err),
         }
@@ -970,7 +967,7 @@ mod tests {
             let h = qv_tts_new(c("/nonexistent/voice.onnx").as_ptr(), 1, &mut err);
             assert!(h.is_null());
             let v: Value = serde_json::from_str(&s(err)).unwrap();
-            assert!(v["error"].as_str().unwrap().len() > 0);
+            assert!(!v["error"].as_str().unwrap().is_empty());
             let mut err: *mut c_char = std::ptr::null_mut();
             let h = qv_stt_new(c(r#"{"model_path":"/nonexistent"}"#).as_ptr(), &mut err);
             assert!(h.is_null());

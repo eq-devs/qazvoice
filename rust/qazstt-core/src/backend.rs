@@ -168,7 +168,7 @@ impl Vocab {
         Ok(Self { pieces: table, blank_id })
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.pieces.len()
     }
 
