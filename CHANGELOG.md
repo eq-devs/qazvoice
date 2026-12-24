@@ -58,6 +58,8 @@ memory footprint of the process). A phone is still to be measured.
   with mapped models.
 - The README has a new section, Limits, with every range the plugin accepts
   and what happens outside it.
+- The prebuilt libraries no longer name the home folder of the machine they
+  were built on. It was part of the source paths in their panic messages.
 
 ## 0.0.6
 

@@ -12,6 +12,10 @@ if [ -z "${ANDROID_NDK_HOME:-}" ]; then
   ANDROID_NDK_HOME=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)
 fi
 export ANDROID_NDK_HOME
+# Panic messages name the source files of the dependencies. Without this they would also
+# name the home folder of whoever builds.
+CARGO_DIR=${CARGO_HOME:-$HOME/.cargo}
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$CARGO_DIR=cargo"
 OUT="$ROOT/android/src/main/jniLibs"
 rm -rf "$OUT"
 cd "$ROOT/rust"
@@ -24,4 +28,7 @@ for abi in arm64-v8a x86_64; do
     echo "error: $abi/libqazvoice.so is not 16 KB aligned"; exit 1
   fi
 done
+if LC_ALL=C grep -qF "$CARGO_DIR" "$OUT"/*/libqazvoice.so; then
+  echo "error: a library names $CARGO_DIR"; exit 1
+fi
 ls -la "$OUT"/*/libqazvoice.so

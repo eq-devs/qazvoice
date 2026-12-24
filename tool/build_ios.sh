@@ -23,6 +23,10 @@ RT=$(clang -print-resource-dir)/lib/darwin
 cd "$ROOT/rust"
 export CARGO_TARGET_DIR=$ROOT/rust/target/ios
 export IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS
+# Panic messages name the source files of the dependencies. Without this they would also
+# name the home folder of whoever builds.
+CARGO_DIR=${CARGO_HOME:-$HOME/.cargo}
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$CARGO_DIR=cargo"
 STAGE=$ROOT/rust/target/ios-frameworks
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 for spec in aarch64-apple-ios:dev:ios:iphoneos aarch64-apple-ios-sim:sim:iossim:iphonesimulator x86_64-apple-ios:simx:iossim:iphonesimulator-x86_64; do
@@ -68,5 +72,8 @@ xcodebuild -create-xcframework \
   -framework "$STAGE/iphoneos/QazVoiceNative.framework" \
   -framework "$STAGE/iphonesimulator/QazVoiceNative.framework" \
   -output "$OUT" >/dev/null
+if LC_ALL=C grep -qF "$CARGO_DIR" "$OUT"/*/QazVoiceNative.framework/QazVoiceNative; then
+  echo "error: a framework names $CARGO_DIR"; exit 1
+fi
 du -sh "$OUT"/*/QazVoiceNative.framework/QazVoiceNative
 nm -gU "$OUT/ios-arm64/QazVoiceNative.framework/QazVoiceNative" | grep -c " _qv_"
