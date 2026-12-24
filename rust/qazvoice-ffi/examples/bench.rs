@@ -19,6 +19,13 @@
 //! A manifest has one JSON object per line: `{"text"}` to synthesize,
 //! `{"audio", "text"}` to recognize (`audio` a 16-bit WAV file).
 //!
+//! `took` is time on the clock, `cpu` the processor time of all threads
+//! together (battery and heat). To compare, in the environment:
+//! `QAZVOICE_MAP_WEIGHTS=0` copies the weights into memory (as 0.0.6 did),
+//! `QAZVOICE_PREPACK=1` or `0` keeps or drops ONNX Runtime's second copy of
+//! quantized weights in every model, `QAZVOICE_SPIN=0` makes idle threads
+//! sleep instead of spin.
+//!
 //! `cargo run --release --example bench -- tts models/tts-kk/voice.onnx threads=2`
 
 use std::collections::HashMap;
@@ -124,6 +131,22 @@ fn evict(_: &Path) {
 
 fn secs(since: Instant) -> f64 {
     since.elapsed().as_secs_f64()
+}
+
+/// Processor time this process has used so far, all its threads together, in
+/// seconds: what the work costs in battery and heat, whatever time it took.
+#[cfg(unix)]
+fn cpu() -> f64 {
+    extern "C" {
+        fn clock() -> std::ffi::c_long;
+    }
+    // POSIX: a million ticks per second.
+    unsafe { clock() as f64 / 1e6 }
+}
+
+#[cfg(not(unix))]
+fn cpu() -> f64 {
+    0.0
 }
 
 /// Resident memory of this process in MB as (own, files): `own` is what only
@@ -404,7 +427,7 @@ fn tts(args: &Args, memory: &Memory) {
     };
     let speaker = args.get("speaker", 0);
     let (mut first, mut samples) = (None, 0usize);
-    let t = Instant::now();
+    let (t, c) = (Instant::now(), cpu());
     for (k, text) in texts.iter().enumerate() {
         let mut all = Vec::new();
         for piece in Tts::pieces(text) {
@@ -416,8 +439,12 @@ fn tts(args: &Args, memory: &Memory) {
             write_wav(&format!("{dir}/{k:02}.wav"), &all, voice.rate as u32);
         }
     }
-    let (took, audio) = (secs(t), samples as f64 / voice.rate);
-    println!("synthesis: first_audio={:.2}s audio={audio:.1}s took={took:.2}s speed={:.1}x real time", first.unwrap_or(0.0), audio / took);
+    let (took, used, audio) = (secs(t), cpu() - c, samples as f64 / voice.rate);
+    println!(
+        "synthesis: first_audio={:.2}s audio={audio:.1}s took={took:.2}s cpu={used:.2}s speed={:.1}x real time",
+        first.unwrap_or(0.0),
+        audio / took
+    );
     memory.report();
 }
 
@@ -565,17 +592,22 @@ fn stop(args: &Args, memory: &Memory) {
 fn stt(args: &Args, memory: &Memory) {
     let engine = Stt::load(args, args.at(1), json!({}));
     let partial = args.get("partial", 0);
-    let (mut wer, mut audio, mut busy, mut interim) = (Wer::default(), 0f64, 0f64, 0f64);
+    let (mut wer, mut audio, mut busy, mut used, mut interim) = (Wer::default(), 0f64, 0f64, 0f64, 0f64);
     for line in args.manifest(2) {
         let (pcm, rate, channels) = read_wav(line["audio"].as_str().unwrap());
         audio += pcm.len() as f64 / (rate as f64 * channels as f64);
-        let t = Instant::now();
+        let (t, c) = (Instant::now(), cpu());
         let (heard, spent) = engine.recognize(&pcm, rate, channels, partial);
         busy += secs(t);
+        used += cpu() - c;
         interim += spent;
         wer.add(line["text"].as_str().unwrap(), &heard);
     }
-    println!("recognition: audio={audio:.1}s WER={:.2}% took={busy:.2}s speed={:.0}x real time interim_text={interim:.2}s", wer.percent(), audio / busy);
+    println!(
+        "recognition: audio={audio:.1}s WER={:.2}% took={busy:.2}s cpu={used:.2}s speed={:.0}x real time interim_text={interim:.2}s",
+        wer.percent(),
+        audio / busy
+    );
     memory.report();
 }
 

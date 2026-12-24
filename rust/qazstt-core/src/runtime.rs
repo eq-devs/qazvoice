@@ -76,14 +76,19 @@ pub(crate) enum Tuning {
     Memory,
 }
 
-/// CPU session options shared by every model in the crate.
+/// CPU session options shared by every model in the crate. To compare:
 /// `QAZVOICE_PREPACK=1` / `=0` sets every session to [`Tuning::Speed`] /
-/// [`Tuning::Memory`], to compare.
+/// [`Tuning::Memory`], and `QAZVOICE_SPIN=0` makes idle threads sleep at once
+/// instead of spinning for the next piece of work (ONNX Runtime's default).
 fn builder(threads: usize, tuning: Tuning) -> ort::Result<SessionBuilder> {
     let env = environment().map_err(|e| ort::Error::new(e.to_string()))?;
     // GraphOptimizationLevel::All = rc.10's Level3 (rc.15's Level3 is ORT_ENABLE_LAYOUT,
     // which onnxruntime < 1.23 rejects).
-    let builder = Session::builder(env)?.with_optimization_level(GraphOptimizationLevel::All)?.with_intra_threads(threads.max(1))?;
+    let spin = !std::env::var("QAZVOICE_SPIN").is_ok_and(|v| v == "0");
+    let builder = Session::builder(env)?
+        .with_optimization_level(GraphOptimizationLevel::All)?
+        .with_intra_threads(threads.max(1))?
+        .with_intra_op_spinning(spin)?;
     let prepack = match std::env::var("QAZVOICE_PREPACK").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
