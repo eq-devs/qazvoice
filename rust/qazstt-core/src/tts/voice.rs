@@ -26,16 +26,18 @@ const HOP: usize = 256;
 /// inside the whole utterance. A sample is made from 12.7 frames to each side
 /// (3 in the first convolution, 7.5 in the 11-tap residual block of the first
 /// stage, the rest in the upsamplers and the three later stages), so 13 are
-/// enough: the samples are the very same in runs of 100 frames and more, and
-/// differ by float rounding in shorter ones.
+/// enough. What remains is float rounding, which depends on the length of a
+/// run and not on the context: none on x86-64 in runs of 100 frames and more,
+/// 1e-4 of full scale between a short run and a long one on ARM.
 const CONTEXT: usize = 13;
 /// Longest run of the vocoder in frames, context included: 4.5 s of audio.
 /// The vocoder's working memory grows with the run, a quarter of a megabyte
 /// per frame, and its time per frame does not change, so a longer chunk is
 /// made in several runs. Each cut costs the context on its two sides: a
-/// sentence of 13 s peaks at 130–170 MB instead of 310 for 7% more work, and
-/// one under 4.5 s is made as before. `QAZVOICE_VOCODER_RUN=n` sets another
-/// limit, to compare (0 = none).
+/// sentence of 12 s peaks at 130–170 MB instead of 310 on x86-64 (210–300
+/// instead of 450 on an Apple M4 Pro) for 7% more work, and one under 4.5 s
+/// is made as before. `QAZVOICE_VOCODER_RUN=n` sets another limit, to compare
+/// (0 = none).
 const MAX_RUN: usize = 384;
 /// Raw peak of an utterance, assumed for a speaker not heard yet (the voice's
 /// speakers peak at 0.2–0.4). See [`Voice::stream_next`].
@@ -653,7 +655,10 @@ mod tests {
 
     /// With the real voice, its random variation turned off: an utterance
     /// made in several runs is the utterance made in one run. On x86-64 the
-    /// samples are the very same; elsewhere the runs may round differently.
+    /// samples are the very same. On ARM a long run rounds differently from
+    /// a short one: nearly every sample differs, by 9e-5 at most, the same
+    /// with 13 or 32 frames of context and wherever the cuts are. Too little
+    /// context is another matter: 9e-4 at the cut with 10 frames, 2e-2 with 8.
     #[test]
     fn runs_give_the_audio_of_the_whole_utterance() {
         let Some(dir) = std::env::var_os("QAZVOICE_MODELS") else { return eprintln!("QAZVOICE_MODELS not set; skipped") };

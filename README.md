@@ -55,15 +55,22 @@ the user force-quits it). iOS shows no download notification; use the
 Models are not bundled with your app. Each one is downloaded on demand from
 [eq-devs/qazvoice-models](https://github.com/eq-devs/qazvoice-models) releases:
 
-| id | used by | download | on disk | RAM when loaded |
-|---|---|---|---|---|
-| `tts-kk` | `QazTts` | 119 MB | 128 MB | ~400 MB |
-| `stt-kk` | `QazStt` | 153 MB | 196 MB | ~600 MB |
-| `punct-kk` | punctuation (optional) | 75 MB | 114 MB | ~300 MB |
-| `stt-kk-giga` | `QazStt(model: highAccuracyModelId)` (optional) | 253 MB | 322 MB | ~500 MB |
+| id | used by | download | on disk |
+|---|---|---|---|
+| `tts-kk` | `QazTts` | 119 MB | 128 MB |
+| `stt-kk` | `QazStt` | 153 MB | 196 MB |
+| `punct-kk` | punctuation (optional) | 75 MB | 114 MB |
+| `stt-kk-giga` | `QazStt(model: highAccuracyModelId)` (optional) | 253 MB | 322 MB |
 
 Large files are downloaded zstd-compressed and unpacked in the background; both the
 download and the unpacked file are checked against SHA-256.
+
+Memory in use, measured on an Apple M4 Pro as the peak memory footprint of the
+process: about 230 MB while speaking (up to 300 MB in a sentence of 12 s), 110 MB
+while recognizing, 115 MB with punctuation. On 64-bit devices the models' weights
+are not part of it: they are mapped from the files above, and the system keeps
+them in memory only while it has room. In 0.0.6 they were copied (360 MB while
+speaking, 550 MB while recognizing with punctuation).
 
 Accuracy on FLEURS Kazakh read speech (word error rate): `stt-kk` 9.3%,
 `stt-kk-giga` 7.8% (about 1.6× slower). Measured on a Pixel 8 Pro: `stt-kk` runs about

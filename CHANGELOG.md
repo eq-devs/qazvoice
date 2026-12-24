@@ -1,29 +1,36 @@
 ## Unreleased
 
-Measured on a 4-core x86-64 Linux machine with ONNX Runtime 1.22, against
-0.0.6; the same on a phone is still to be measured.
+Measured against 0.0.6 with ONNX Runtime 1.22 on a 4-core x86-64 Linux machine
+(the app's own memory, without mapped files) and on an Apple M4 Pro (the peak
+memory footprint of the process). A phone is still to be measured.
 
 - Memory. On 64-bit devices a loaded model's weights are mapped from the model
-  files instead of copied into memory. The app's own memory at its peak: with
-  the voice 133 MB instead of 272 MB (69 MB between sentences), with the
-  recognizer 87 MB instead of 371 MB, with the recognizer and punctuation
-  97 MB instead of 571 MB, with the high-accuracy recognizer 40 MB instead of
-  536 MB. The output is the same bit for bit. The recognizer and the
-  punctuation model also no longer keep ONNX Runtime's second copy of their
-  quantized weights, which costs 9–15% of the recognition speed gained below.
-- Memory while speaking no longer grows with the sentence. The voice's
-  working memory was a quarter of a megabyte for every 12 ms of a sentence:
-  308 MB at the peak of a sentence of 13 s. A sentence longer than 4.5 s of
-  audio is now made in several runs, with the same samples: 131–166 MB for
-  that sentence, for 2–7% more work on such sentences (each cut repeats 0.3 s
-  of audio). Shorter sentences are made as before.
+  files instead of copied into memory, and the recognizer and the punctuation
+  model no longer keep ONNX Runtime's second copy of their quantized weights.
+  At the peak, on the M4 Pro: 179–233 MB instead of 330–367 MB while speaking,
+  105–108 MB instead of 429 MB while recognizing, 115 MB instead of 549 MB
+  with punctuation. On x86-64: 133 MB instead of 272 MB with the voice, 87 MB
+  instead of 371 MB with the recognizer, 97 MB instead of 571 MB with
+  punctuation, 40 MB instead of 536 MB with the high-accuracy recognizer. The
+  output is the same bit for bit. Doing without the second copy costs the
+  recognizer 9–20% of the speed gained below.
+- Memory while speaking no longer grows without limit with the sentence. The
+  voice's working memory was a quarter of a megabyte for every 12 ms of a
+  sentence. A sentence longer than 4.5 s of audio is now made in several runs:
+  for a sentence of 12 s, 211–297 MB instead of 443–463 MB on the M4 Pro and
+  131–166 MB instead of 308 MB on x86-64, 2–4% slower on such a sentence (each
+  cut repeats 0.3 s of audio). Shorter sentences are made as before.
 - Recognition speed. Audio that is not at 16 kHz is resampled about 75 times
   faster (0.14 ms per second of audio instead of 10 ms), and the features of
-  both recognizers are computed 5.7 times faster. A 22 kHz file is recognized
-  70–82 times faster than real time instead of 43–44 (63–65 instead of 42–43
-  with punctuation), and 63–69 instead of 37–39 with the high-accuracy model.
-  The recognized text and its times are the same. The voice is as fast as
-  before.
+  both recognizers are computed 5.7 times faster. On x86-64 a 22 kHz file is
+  recognized 70–82 times faster than real time instead of 43–44 (63–65 instead
+  of 42–43 with punctuation), and 63–69 instead of 37–39 with the
+  high-accuracy model. On the M4 Pro, on battery: 76–89 instead of 46, and
+  56–79 instead of 40–54 with punctuation. The recognized text and its times
+  are the same. The voice is as fast as before.
+- Models load faster: the recognizer with punctuation in 0.46 s instead of
+  0.73 s on x86-64 and 0.62 s instead of 0.80 s on the M4 Pro, the voice in
+  0.26 s instead of 0.35 s on x86-64.
 - Interim results adapt to the device: the next one waits at least twice as
   long as the last one took, so they take a third of the engine at most.
   Before, on a slow device or late in a long utterance, they could take most
