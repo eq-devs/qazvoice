@@ -599,7 +599,7 @@ pub mod fastconformer {
             .with_optimization_level(GraphOptimizationLevel::All)?
             .with_intra_threads(threads.max(1))?
             .with_intra_op_spinning(SPIN.load(std::sync::atomic::Ordering::Relaxed))?;
-        if std::env::var("QAZSTT_CPU_ARENA").is_ok_and(|v| v == "0") {
+        if !cpu_arena() {
             return Ok(builder.with_memory_pattern(false)?.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?);
         }
         Ok(builder)
@@ -725,8 +725,14 @@ pub mod fastconformer {
         Ok(o)
     }
 
+    fn cpu_arena() -> bool {
+        !std::env::var("QAZSTT_CPU_ARENA").is_ok_and(|v| v == "0")
+    }
+
+    /// Without the arena there is nothing to shrink, and ONNX Runtime fails a
+    /// run that asks for it.
     fn arena_shrink() -> bool {
-        !std::env::var("QAZSTT_ARENA_SHRINK").is_ok_and(|v| v == "0")
+        cpu_arena() && !std::env::var("QAZSTT_ARENA_SHRINK").is_ok_and(|v| v == "0")
     }
 
     fn shared_weights(path: &Path) -> Option<ort::session::builder::PrepackedWeights> {
