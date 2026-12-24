@@ -530,14 +530,15 @@ pub fn numbers_to_digits(text: &str) -> String {
         // Lone small ordinals read better as words ("бірінші рет", "екінші").
         let lone_small_ordinal = ordinal.is_some() && run.len() == 1 && run[0].0 < 10;
         if !run.is_empty() && !is_lone_one && !lone_small_ordinal {
-            if let Some(v) = compose_number(&run) {
+            if let Some(numbers) = compose_numbers(&run) {
                 // Years drop the ordinal suffix in writing: "1940 жылы".
                 let year_follows = tokens.get(j).map(|t| t.to_lowercase().starts_with("жыл")).unwrap_or(false);
                 let suf = match ordinal {
                     Some(s) if !year_follows => format!("-{s}"),
                     _ => String::new(),
                 };
-                out.push(format!("{v}{suf}{trailing}"));
+                let digits = numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(" ");
+                out.push(format!("{digits}{suf}{trailing}"));
                 i = j;
                 continue;
             }
@@ -548,34 +549,81 @@ pub fn numbers_to_digits(text: &str) -> String {
     out.join(" ")
 }
 
-fn compose_number(run: &[(u64, NumKind, String)]) -> Option<u64> {
-    // Standard "total + current, multiply current on scale" algorithm.
-    let mut total: u64 = 0;
-    let mut current: u64 = 0;
-    let mut last_scale: u64 = u64::MAX;
-    for &(v, kind, _) in run {
-        match kind {
-            NumKind::Unit => {
-                current = current.checked_add(v)?;
-            }
-            NumKind::Scale => {
-                let base = if current == 0 { 1 } else { current };
-                if v >= 1_000 {
-                    // Big scale: fold everything so far.
-                    if v >= last_scale {
-                        return None; // "мың мың" — malformed
-                    }
-                    total = total.checked_add(base.checked_mul(v)?)?;
-                    current = 0;
-                    last_scale = v;
-                } else {
-                    // жүз
-                    current = base.checked_mul(v)?;
-                }
+/// A number while its words arrive: closed thousands groups in `total`, and
+/// the open group of up to three digits.
+struct Spoken {
+    total: u64,
+    /// The last scale closed; the next must be smaller ("миллион … мың").
+    last_scale: u64,
+    /// The digit that the following "жүз" multiplies.
+    times: Option<u64>,
+    hundreds: Option<u64>,
+    tens: Option<u64>,
+    ones: Option<u64>,
+    /// "нөл", which stands alone.
+    zero: bool,
+    any: bool,
+}
+
+impl Spoken {
+    fn new() -> Self {
+        Self { total: 0, last_scale: u64::MAX, times: None, hundreds: None, tens: None, ones: None, zero: false, any: false }
+    }
+
+    fn group(&self) -> u64 {
+        self.hundreds.unwrap_or(0) + self.tens.unwrap_or(0) + self.ones.unwrap_or(0)
+    }
+
+    fn value(&self) -> Option<u64> {
+        self.total.checked_add(self.group())
+    }
+}
+
+/// The numbers that a run of number words spells, in order: "екі жүз отыз бір"
+/// is one number, "бір екі үш" is three. A word that cannot continue the
+/// number so far starts the next one: a second unit, a ten after a unit, a
+/// hundred after a hundred, a scale that is not smaller than the one before.
+/// `None` when a number does not fit in 64 bits.
+fn compose_numbers(run: &[(u64, NumKind, String)]) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    let mut n = Spoken::new();
+    for (i, &(v, kind, _)) in run.iter().enumerate() {
+        // A unit right before "жүз" is how many hundreds, not the last digit.
+        let before_hundred = matches!(run.get(i + 1), Some(&(100, NumKind::Scale, _)));
+        let open = n.hundreds.is_some() || n.tens.is_some() || n.ones.is_some();
+        let fits = !n.zero
+            && match (kind, v) {
+                (NumKind::Unit, 0) => !n.any,
+                (NumKind::Unit, 1..=9) if before_hundred => !open,
+                (NumKind::Unit, 1..=9) => n.ones.is_none(),
+                (NumKind::Unit, _) => n.tens.is_none() && n.ones.is_none(),
+                (NumKind::Scale, 100) => !open,
+                (NumKind::Scale, _) => v < n.last_scale,
+            };
+        if !fits {
+            out.push(n.value()?);
+            n = Spoken::new();
+        }
+        n.any = true;
+        match (kind, v) {
+            (NumKind::Unit, 0) => n.zero = true,
+            (NumKind::Unit, 1..=9) if before_hundred => n.times = Some(v),
+            (NumKind::Unit, 1..=9) => n.ones = Some(v),
+            (NumKind::Unit, _) => n.tens = Some(v),
+            (NumKind::Scale, 100) => n.hundreds = Some(n.times.take().unwrap_or(1).checked_mul(100)?),
+            (NumKind::Scale, _) => {
+                // "мың" alone is one thousand.
+                let group = if n.group() == 0 { 1 } else { n.group() };
+                n.total = n.total.checked_add(group.checked_mul(v)?)?;
+                (n.hundreds, n.tens, n.ones) = (None, None, None);
+                n.last_scale = v;
             }
         }
     }
-    Some(total.checked_add(current)?)
+    if n.any {
+        out.push(n.value()?);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -638,6 +686,32 @@ mod tests {
         assert_eq!(numbers_to_digits("бір адам келді"), "бір адам келді");
         assert_eq!(numbers_to_digits("екі миллион жеті жүз мың"), "2700000");
         assert_eq!(numbers_to_digits("Бағасы он тоғыз, екі жүз"), "Бағасы 19, 200");
+    }
+
+    /// Numbers said one after another used to be added up: a phone number
+    /// dictated digit by digit came out as the sum of its digits.
+    #[test]
+    fn numbers_said_in_a_row_stay_apart() {
+        assert_eq!(numbers_to_digits("нөл нөл жеті"), "0 0 7");
+        assert_eq!(numbers_to_digits("бір екі үш төрт бес"), "1 2 3 4 5");
+        assert_eq!(numbers_to_digits("екі үш күн"), "2 3 күн");
+        assert_eq!(numbers_to_digits("жиырма отыз адам"), "20 30 адам");
+        assert_eq!(numbers_to_digits("он бір он екі"), "11 12");
+        assert_eq!(numbers_to_digits("жүз екі жүз адам"), "100 200 адам");
+        assert_eq!(numbers_to_digits("бес жүз алты жүз"), "500 600");
+        assert_eq!(numbers_to_digits("үш жүз жүз"), "300 100");
+        assert_eq!(numbers_to_digits("мың мың"), "1000 1000");
+        assert_eq!(numbers_to_digits("елу алпыс"), "50 60");
+        assert_eq!(numbers_to_digits("бес он"), "5 10");
+        assert_eq!(numbers_to_digits("он бес он алтыншы"), "15 16-шы");
+        // One number is still one number.
+        assert_eq!(numbers_to_digits("он мың"), "10000");
+        assert_eq!(numbers_to_digits("жүз мың"), "100000");
+        assert_eq!(numbers_to_digits("мың бір жүз"), "1100");
+        assert_eq!(numbers_to_digits("екі мың жиырма алты"), "2026");
+        assert_eq!(numbers_to_digits("тоғыз жүз тоқсан тоғыз мың тоғыз жүз тоқсан тоғыз"), "999999");
+        assert_eq!(numbers_to_digits("бір миллион бір"), "1000001");
+        assert_eq!(numbers_to_digits("нөл"), "0");
     }
 
     #[test]
