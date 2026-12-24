@@ -25,9 +25,29 @@ pub const HOP: usize = 256;
 /// the samples it would produce inside the whole utterance (its receptive
 /// field is under 12 frames a side; 16 gives bit-identical audio).
 pub const CONTEXT: usize = 16;
+/// Most frames of `z` the vocoder takes in one run (5.9 s of audio). Its
+/// working memory grows with the run: 19 s of audio decoded at once needs
+/// 480 MB on top of the loaded voice, in runs of this length 150 MB. The audio
+/// is the same (each run sees [`CONTEXT`] frames either side); every run after
+/// the first costs 2 × [`CONTEXT`] more frames to decode, 3–6 % of a long
+/// sentence. Sentences shorter than this are one run, as before.
+pub const MAX_RUN: usize = 512;
 /// Raw peak of an utterance, assumed for a speaker not heard yet (the voice's
 /// speakers peak at 0.2–0.4). See [`Voice::stream_next`].
 const TYPICAL_PEAK: f32 = 0.3;
+
+/// Lengths of the fewest equal runs of at most [`MAX_RUN`] frames that cover
+/// `frames`.
+fn runs(frames: usize) -> impl Iterator<Item = usize> {
+    let n = frames.div_ceil(MAX_RUN).max(1);
+    (0..n).map(move |i| frames / n + usize::from(i < frames % n)).filter(|&len| len > 0)
+}
+
+/// Frames of context the vocoder decodes again because a chunk of `frames`
+/// is made in several runs (see [`MAX_RUN`]).
+fn run_overlap(frames: usize) -> f32 {
+    (2 * CONTEXT * (frames.div_ceil(MAX_RUN).max(1) - 1)) as f32
+}
 
 pub struct Voice {
     model: Model,
@@ -159,6 +179,9 @@ impl PieceStream {
 /// instead of the wait at the start. Each cut costs the vocoder 2 × [`CONTEXT`]
 /// extra frames, so there are at most three chunks. A device that is too slow
 /// gets one chunk (the whole utterance), which is what happens without streaming.
+///
+/// A chunk longer than [`MAX_RUN`] is decoded in several runs and handed over
+/// whole; the frames those runs decode twice are counted here as work.
 pub fn plan_chunks(total: usize, ratio: f32, next: usize) -> Vec<usize> {
     const MIN_FIRST: usize = 24; // 0.28 s: enough to fill the audio output's start buffer
     const MIN_CHUNK: usize = 16;
@@ -170,17 +193,19 @@ pub fn plan_chunks(total: usize, ratio: f32, next: usize) -> Vec<usize> {
     let (t, c) = (total as f32, CONTEXT as f32);
     // All work (this utterance with its cuts, then the next one) must fit in
     // the time until this utterance has been heard.
-    let for_next = t + 3.0 * c + next as f32 - (t + GAP) / ratio;
+    // However the utterance is cut, its runs decode at most this much twice.
+    let overlap = 2.0 * c * (total / MAX_RUN) as f32;
+    let for_next = t + 3.0 * c + overlap + next as f32 - (t + GAP) / ratio;
     let mut first = MIN_FIRST.max(for_next.max(0.0).ceil() as usize);
     'first: while first + MIN_CHUNK <= total {
         let mut plan = vec![first];
         // Times in frames of audio. Playback starts when the first chunk is ready.
-        let start = ratio * (first as f32 + c);
+        let start = ratio * (first as f32 + c + run_overlap(first));
         let (mut now, mut done) = (start, first);
         while done < total {
             let rest = total - done;
             let budget = start + done as f32 - now; // until playback reaches `done`
-            if ratio * (rest as f32 + c) <= budget {
+            if ratio * (rest as f32 + c + run_overlap(rest)) <= budget {
                 plan.push(rest);
                 break;
             }
@@ -189,13 +214,16 @@ pub fn plan_chunks(total: usize, ratio: f32, next: usize) -> Vec<usize> {
                 first += 8;
                 continue 'first;
             }
-            let take = (can as usize).min(rest - MIN_CHUNK);
+            // A chunk of `can` frames in several runs would be late by their
+            // overlap: take that much less (a shorter chunk has no more runs).
+            let can = can - run_overlap(can as usize);
+            let take = (can.max(0.0) as usize).min(rest - MIN_CHUNK);
             if take < MIN_CHUNK {
                 first += 8;
                 continue 'first;
             }
             plan.push(take);
-            now += ratio * (take as f32 + 2.0 * c);
+            now += ratio * (take as f32 + 2.0 * c + run_overlap(take));
             done += take;
         }
         return plan;
@@ -290,7 +318,7 @@ impl Voice {
             Model::Whole(_) => self.run_whole(phonemes, opts)?,
             Model::Split { .. } => {
                 let (z, channels, frames, g) = self.encode(phonemes, opts)?;
-                self.decode(&z, channels, 0, frames, 0, frames, &g)?
+                self.decode(&z, channels, 0, frames, &g)?
             }
         };
         // Piper normalizes each utterance to its peak; keep that, with headroom.
@@ -339,8 +367,7 @@ impl Voice {
         }
         let Some(&len) = s.plan.get(s.next_chunk) else { return Ok(None) };
         let (from, to) = (s.done_frames, (s.done_frames + len).min(s.frames));
-        let (lo, hi) = (from.saturating_sub(CONTEXT), (to + CONTEXT).min(s.frames));
-        let mut audio = self.decode(&s.z, s.channels, lo, hi, from, to, &s.g)?;
+        let mut audio = self.decode(&s.z, s.channels, from, to, &s.g)?;
         s.next_chunk += 1;
         s.done_frames = to;
         let old = 0.95 / s.peak;
@@ -421,10 +448,25 @@ impl Voice {
         Ok((z.to_vec(), shape[1] as usize, shape[2] as usize, g.to_vec()))
     }
 
-    /// Vocoder half on frames `lo..hi` of `z`; returns the audio of frames
+    /// Vocoder half: the audio of frames `from..to` of `z`, made in runs of at
+    /// most [`MAX_RUN`] frames, each with [`CONTEXT`] frames of `z` either side.
+    fn decode(&mut self, z: &[f32], channels: usize, from: usize, to: usize, g: &[f32]) -> Result<Vec<f32>, BackendError> {
+        let frames = z.len().checked_div(channels).unwrap_or(0);
+        let to = to.min(frames);
+        let mut audio = Vec::with_capacity(to.saturating_sub(from) * HOP);
+        let mut at = from;
+        for len in runs(to.saturating_sub(from)) {
+            let end = at + len;
+            audio.extend(self.decode_run(z, channels, at.saturating_sub(CONTEXT), (end + CONTEXT).min(frames), at, end, g)?);
+            at = end;
+        }
+        Ok(audio)
+    }
+
+    /// One vocoder run on frames `lo..hi` of `z`; returns the audio of frames
     /// `from..to` (`lo <= from <= to <= hi`; the rest is context).
     #[allow(clippy::too_many_arguments)]
-    fn decode(&mut self, z: &[f32], channels: usize, lo: usize, hi: usize, from: usize, to: usize, g: &[f32]) -> Result<Vec<f32>, BackendError> {
+    fn decode_run(&mut self, z: &[f32], channels: usize, lo: usize, hi: usize, from: usize, to: usize, g: &[f32]) -> Result<Vec<f32>, BackendError> {
         let inf = |e: ort::Error| BackendError::Inference(e.to_string());
         let frames = z.len().checked_div(channels).unwrap_or(0);
         if hi <= lo || hi > frames {
@@ -529,7 +571,7 @@ mod tests {
         let (mut now, mut done, mut start, mut starved) = (0.0f32, 0usize, 0.0f32, 0.0f32);
         for (i, &n) in plan.iter().enumerate() {
             let ctx = if i > 0 { CONTEXT } else { 0 } + if done + n < total { CONTEXT } else { 0 };
-            now += ratio * (n + ctx) as f32;
+            now += ratio * ((n + ctx) as f32 + run_overlap(n));
             if i == 0 {
                 start = now;
             } else {
@@ -541,8 +583,45 @@ mod tests {
     }
 
     #[test]
+    fn runs_are_equal_cover_the_frames_and_stay_within_the_limit() {
+        assert_eq!(runs(0).count(), 0);
+        assert_eq!(runs(1).collect::<Vec<_>>(), [1]);
+        assert_eq!(runs(MAX_RUN).collect::<Vec<_>>(), [MAX_RUN]);
+        assert_eq!(runs(MAX_RUN + 1).collect::<Vec<_>>(), [MAX_RUN / 2 + 1, MAX_RUN / 2]);
+        for frames in (0..5_000).step_by(7) {
+            let r: Vec<usize> = runs(frames).collect();
+            assert_eq!(r.iter().sum::<usize>(), frames);
+            assert_eq!(r.len(), frames.div_ceil(MAX_RUN), "{frames}: {r:?}");
+            assert!(r.iter().all(|&n| n <= MAX_RUN) && r.iter().max().unwrap_or(&0) - r.iter().min().unwrap_or(&0) <= 1, "{frames}: {r:?}");
+            assert_eq!(run_overlap(frames), (2 * CONTEXT * r.len().saturating_sub(1)) as f32);
+        }
+    }
+
+    /// With the real voice (`QAZVOICE_MODELS`, laid out as for
+    /// `qazvoice-ffi/tests/models.rs`); skipped without it.
+    #[test]
+    fn runs_give_the_audio_of_one_run_over_the_whole_sentence() {
+        let Some(dir) = std::env::var_os("QAZVOICE_MODELS") else { return eprintln!("QAZVOICE_MODELS not set; skipped") };
+        let mut v = Voice::load(&Path::new(&dir).join("tts-kk/voice.onnx"), 2).unwrap();
+        let ph = text::phonemize("бүгін алматыда ауа райы өте жақсы болады, күн ашық, жел әлсіз, сондықтан саябақта серуендеуге болады, ал ертең жаңбыр жаууы мүмкін.");
+        let (z, channels, frames, g) = v.encode(&ph, &SynthOptions::default()).unwrap();
+        assert!(frames > MAX_RUN + 2 * CONTEXT, "{frames} frames: one run");
+        let whole = v.decode_run(&z, channels, 0, frames, 0, frames, &g).unwrap();
+        let in_runs = v.decode(&z, channels, 0, frames, &g).unwrap();
+        assert_eq!(in_runs.len(), whole.len());
+        let diff = in_runs.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "runs differ from one run by {diff}");
+        // A chunk in the middle, as a stream takes it.
+        let (from, to) = (40, frames - 40);
+        let part = v.decode(&z, channels, from, to, &g).unwrap();
+        let diff = part.iter().zip(&whole[from * HOP..to * HOP]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(part.len(), (to - from) * HOP);
+        assert!(diff < 1e-5, "a chunk in runs differs from one run by {diff}");
+    }
+
+    #[test]
     fn chunk_plans_cover_the_utterance_and_never_starve_playback() {
-        for total in [10, 40, 80, 150, 260, 400, 900] {
+        for total in [10, 40, 80, 150, 260, 400, 900, 1_300, 1_900, 3_000] {
             for ratio in [0.05, 0.2, 0.3, 0.5, 0.7, 0.9, 0.94] {
                 for next in [0, total / 2, total, total * 2] {
                     let plan = plan_chunks(total, ratio, next);
@@ -551,10 +630,11 @@ mod tests {
                     let (start, starved) = play(&plan, ratio);
                     assert!(starved <= 0.01, "{total} {ratio} {next}: {plan:?} waits {starved} frames");
                     // Never later than synthesizing the whole utterance first.
-                    assert!(start <= ratio * total as f32 + 0.01, "{plan:?}");
+                    assert!(start <= ratio * (total as f32 + run_overlap(total)) + 0.01, "{plan:?}");
                     if plan.len() > 1 {
                         // The next utterance is ready when this one has been heard (12 frames of grace).
-                        let work = ratio * (total + next + 2 * CONTEXT * (plan.len() - 1)) as f32;
+                        let overlap: f32 = plan.iter().map(|&n| run_overlap(n)).sum();
+                        let work = ratio * ((total + next + 2 * CONTEXT * (plan.len() - 1)) as f32 + overlap);
                         assert!(work <= start + total as f32 + 12.5, "{total} {ratio} {next}: {plan:?}");
                     }
                 }

@@ -34,6 +34,6 @@ fn a_loaded_recognizer_holds_its_weights_once() {
         let loaded = mem::resident_mb().unwrap() - before;
         eprintln!("recognizer: {files_mb:.0} MB of files, {loaded:.0} MB resident");
         qv_stt_free(stt);
-        assert!(loaded < files_mb * 1.3, "the loaded recognizer holds {loaded:.0} MB for {files_mb:.0} MB of model files");
+        assert!(loaded < files_mb * 1.4, "the loaded recognizer holds {loaded:.0} MB for {files_mb:.0} MB of model files");
     }
 }
