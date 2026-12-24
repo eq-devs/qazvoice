@@ -547,7 +547,9 @@ pub mod fastconformer {
             let layers = json_numbers(&meta, "pred_rnn_layers").and_then(|v| v.first().copied()).unwrap_or(1);
             let hidden = json_numbers(&meta, "pred_hidden").and_then(|v| v.first().copied()).unwrap_or(640);
             let (encoder, weights) = cpu_session(&files.encoder, threads, Tuning::Memory)?;
-            // The joint runs once per emitted token / frame on tiny tensors: one thread is fastest.
+            // The token decoder runs once per recognized token, between the
+            // encoder's runs. One thread: with more, its threads and the
+            // encoder's wait for the same cores and nothing is gained (measured).
             let joint = JointSession { session: cpu_session(&dir.join("decoder_joint.onnx"), 1, Tuning::Speed)?.0, state_shape: [layers, 1, hidden] };
             Ok(Self { encoder, joint, pipe: CtcPipeline::new(vocab), durations, max_symbols, weights })
         }
