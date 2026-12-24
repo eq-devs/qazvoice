@@ -225,22 +225,34 @@ pub fn i16_to_f32(input: &[i16]) -> Vec<f32> {
 }
 
 const HALF_TAPS: isize = 16;
+const TAPS: usize = 2 * HALF_TAPS as usize;
 
-/// One output sample of the windowed-sinc filter: `center` is its position in
-/// input samples, `at(k)` the input sample with absolute index `k` (`None` past
-/// either end of the stream; those taps are left out and the rest renormalized).
+/// Rate pairs whose output samples fall on more places between two input
+/// samples than this are filtered without a table. Every usual rate has far
+/// fewer on the way to 16 kHz (48 kHz has 1, 44.1 kHz has 160, 11.025 kHz has
+/// 640); only an odd one such as 44 099 Hz has more.
+const MAX_PHASES: u64 = 1_024;
+
+/// The weight of the input sample `d` samples from an output sample:
+/// windowed sinc, Blackman window over the tap span.
+fn tap_weight(d: f64, cutoff: f64) -> f64 {
+    let x = d * cutoff;
+    let sinc = if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+    let t = d / HALF_TAPS as f64; // -1..1
+    sinc * (0.42 + 0.5 * (std::f64::consts::PI * t).cos() + 0.08 * (2.0 * std::f64::consts::PI * t).cos())
+}
+
+/// One output sample of the windowed-sinc filter, weight by weight: `center`
+/// is its position in input samples, `at(k)` the input sample with absolute
+/// index `k` (`None` past either end of the stream; those taps are left out
+/// and the rest renormalized).
 fn sinc_tap(center: f64, cutoff: f64, at: impl Fn(isize) -> Option<f32>) -> f32 {
     let base = center.floor() as isize;
     let mut acc = 0.0f64;
     let mut wsum = 0.0f64;
     for k in (base - HALF_TAPS + 1)..=(base + HALF_TAPS) {
         let Some(v) = at(k) else { continue };
-        let x = (k as f64 - center) * cutoff;
-        let sinc = if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
-        // Blackman window over the tap span.
-        let t = (k as f64 - center) / HALF_TAPS as f64; // -1..1
-        let w = 0.42 + 0.5 * (std::f64::consts::PI * t).cos() + 0.08 * (2.0 * std::f64::consts::PI * t).cos();
-        let coeff = sinc * w;
+        let coeff = tap_weight(k as f64 - center, cutoff);
         acc += v as f64 * coeff;
         wsum += coeff;
     }
@@ -256,31 +268,43 @@ fn sinc_cutoff(from_rate: u32, to_rate: u32) -> f64 {
     (if to_rate < from_rate { to_rate as f64 / from_rate as f64 } else { 1.0 }) * 0.95
 }
 
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
 /// Windowed-sinc resampler (Blackman window, 16 taps per side) for a whole
 /// buffer. Quality is more than enough for ASR; for extreme ratios it still
 /// behaves because the low-pass cutoff tracks the lower of the two rates.
 /// For audio that arrives in pieces use [`Resampler`]: calling this per piece
 /// distorts every piece boundary.
 pub fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if from_rate == to_rate || input.is_empty() {
-        return input.to_vec();
-    }
-    let ratio = to_rate as f64 / from_rate as f64;
-    let out_len = ((input.len() as f64) * ratio).round() as usize;
-    let cutoff = sinc_cutoff(from_rate, to_rate);
-    (0..out_len)
-        .map(|n| sinc_tap(n as f64 / ratio, cutoff, |k| (k >= 0).then(|| input.get(k as usize).copied()).flatten()))
-        .collect()
+    let mut r = Resampler::new(from_rate, to_rate);
+    let mut out = r.process(input);
+    out.extend(r.flush());
+    out
 }
 
 /// Streaming version of [`resample`]: feed mono audio in pieces of any size and
 /// get the same samples as one call over the whole stream (history is kept
 /// across pieces, so there is nothing to hear at the seams).
+///
+/// Output sample `n` sits at `n * down / up` input samples, where `up / down`
+/// is the two rates in lowest terms: it can only fall on `up` places between
+/// two input samples, so the weights of each place are worked out once.
 pub struct Resampler {
     from_rate: u32,
     to_rate: u32,
     ratio: f64,
     cutoff: f64,
+    up: u64,
+    down: u64,
+    /// `up` rows of [`TAPS`] weights, each row summing to 1; empty when the
+    /// rates give more than [`MAX_PHASES`] rows.
+    table: Vec<f64>,
     /// Input still needed by future outputs; `buf[0]` has absolute index `offset`.
     buf: Vec<f32>,
     offset: usize,
@@ -292,16 +316,25 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(from_rate: u32, to_rate: u32) -> Self {
-        Self {
-            from_rate,
-            to_rate,
-            ratio: to_rate as f64 / from_rate.max(1) as f64,
-            cutoff: sinc_cutoff(from_rate.max(1), to_rate),
-            buf: Vec::new(),
-            offset: 0,
-            total_in: 0,
-            produced: 0,
+        Self::with_table_limit(from_rate, to_rate, MAX_PHASES)
+    }
+
+    fn with_table_limit(from_rate: u32, to_rate: u32, max_phases: u64) -> Self {
+        let from = from_rate.max(1);
+        let g = gcd(from, to_rate).max(1);
+        let (up, down) = ((to_rate / g) as u64, (from / g) as u64);
+        let cutoff = sinc_cutoff(from, to_rate);
+        let mut table = Vec::new();
+        if from != to_rate && (1..=max_phases).contains(&up) {
+            table.reserve_exact(up as usize * TAPS);
+            for phase in 0..up {
+                let frac = phase as f64 / up as f64;
+                let row: [f64; TAPS] = std::array::from_fn(|i| tap_weight(i as f64 - (HALF_TAPS - 1) as f64 - frac, cutoff));
+                let sum: f64 = row.iter().sum();
+                table.extend(row.iter().map(|w| w / sum));
+            }
         }
+        Self { from_rate, to_rate, ratio: to_rate as f64 / from as f64, cutoff, up, down, table, buf: Vec::new(), offset: 0, total_in: 0, produced: 0 }
     }
 
     pub fn rates(&self) -> (u32, u32) {
@@ -329,23 +362,44 @@ impl Resampler {
         out
     }
 
+    /// Where output sample `n` sits: the input sample at or before it, and
+    /// which of the `up` places after that sample.
+    fn place(&self, n: usize) -> (isize, usize) {
+        let pos = n as u64 * self.down;
+        ((pos / self.up.max(1)) as isize, (pos % self.up.max(1)) as usize)
+    }
+
     fn drain(&mut self, last: bool) -> Vec<f32> {
-        let mut out = Vec::new();
         let total_out = (self.total_in as f64 * self.ratio).round() as usize;
+        let mut out = Vec::with_capacity(if last { total_out.saturating_sub(self.produced) } else { (self.buf.len() as f64 * self.ratio) as usize + 1 });
+        let (buf, offset, total_in) = (&self.buf, self.offset as isize, self.total_in as isize);
         loop {
-            let center = self.produced as f64 / self.ratio;
-            let base = center.floor() as isize;
-            let ready = if last { self.produced < total_out } else { base + HALF_TAPS < self.total_in as isize };
+            let (base, phase) = self.place(self.produced);
+            let ready = if last { self.produced < total_out } else { base + HALF_TAPS < total_in };
             if !ready {
                 break;
             }
-            let (buf, offset) = (&self.buf, self.offset as isize);
-            out.push(sinc_tap(center, self.cutoff, |k| (k >= offset).then(|| buf.get((k - offset) as usize).copied()).flatten()));
+            let first = base - HALF_TAPS + 1;
+            out.push(if !self.table.is_empty() && first >= offset && base + HALF_TAPS < total_in {
+                let taps = &buf[(first - offset) as usize..][..TAPS];
+                let weights = &self.table[phase * TAPS..][..TAPS];
+                // Four sums side by side: the processor adds them in parallel.
+                let mut acc = [0.0f64; 4];
+                for (t, w) in taps.chunks_exact(4).zip(weights.chunks_exact(4)) {
+                    for i in 0..4 {
+                        acc[i] += t[i] as f64 * w[i];
+                    }
+                }
+                ((acc[0] + acc[1]) + (acc[2] + acc[3])) as f32
+            } else {
+                // The ends of the stream, where some taps have no sample.
+                let center = base as f64 + phase as f64 / self.up.max(1) as f64;
+                sinc_tap(center, self.cutoff, |k| (k >= offset).then(|| buf.get((k - offset) as usize).copied()).flatten())
+            });
             self.produced += 1;
         }
         // Drop input no future output can reach.
-        let next_base = (self.produced as f64 / self.ratio).floor() as isize;
-        let keep_from = (next_base - HALF_TAPS + 1).max(self.offset as isize) as usize;
+        let keep_from = (self.place(self.produced).0 - HALF_TAPS + 1).max(self.offset as isize) as usize;
         if keep_from > self.offset {
             self.buf.drain(..(keep_from - self.offset).min(self.buf.len()));
             self.offset = keep_from;
@@ -432,6 +486,32 @@ mod tests {
                 assert!(max < 1e-6, "{from}->{to} piece {piece}: max diff {max}");
             }
         }
+    }
+
+    /// What the resampler gave before it kept a table of weights: every
+    /// sample worked out weight by weight, three sines and cosines each.
+    fn resample_by_the_book(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+        let ratio = to as f64 / from as f64;
+        let cutoff = sinc_cutoff(from, to);
+        (0..(input.len() as f64 * ratio).round() as usize)
+            .map(|n| sinc_tap(n as f64 / ratio, cutoff, |k| (k >= 0).then(|| input.get(k as usize).copied()).flatten()))
+            .collect()
+    }
+
+    #[test]
+    fn the_table_gives_the_samples_of_the_sum_worked_out_weight_by_weight() {
+        for from in [8_000, 11_025, 12_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000, 44_099] {
+            // A tone plus a rough ramp: nothing a filter could pass by luck.
+            let s: Vec<f32> = sine(from, 1_234.5, 0.3).iter().enumerate().map(|(i, v)| v + ((i * 7_919) % 199) as f32 / 398.0 - 0.25).collect();
+            let book = resample_by_the_book(&s, from, 16_000);
+            let got = resample(&s, from, 16_000);
+            assert_eq!(got.len(), book.len(), "{from} Hz");
+            let max = got.iter().zip(&book).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max <= 2.0 * f32::EPSILON, "{from} Hz: the table is {max} away from the sum");
+        }
+        // A rate with too many places for a table is still worked out by the book.
+        assert!(Resampler::new(44_099, 16_000).table.is_empty());
+        assert_eq!(Resampler::new(44_100, 16_000).table.len(), 160 * TAPS);
     }
 
     #[test]
