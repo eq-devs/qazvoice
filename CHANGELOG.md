@@ -1,4 +1,4 @@
-## Unreleased
+## 0.0.7
 
 Measured against 0.0.6 with ONNX Runtime 1.22 on a 4-core x86-64 Linux machine
 (the app's own memory, without mapped files) and on an Apple M4 Pro (the peak

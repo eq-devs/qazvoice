@@ -48,7 +48,7 @@ void main() {
       expect(m.downloadSize, greaterThan(100 << 20));
       expect(() => QazVoice.model('nope'), throwsArgumentError);
       expect(QazVoice.attributions.first.text, isNotEmpty);
-      expect(QazVoice.version, '0.0.6');
+      expect(QazVoice.version, '0.0.7');
     });
 
     test('download goes through progress to installed', () async {

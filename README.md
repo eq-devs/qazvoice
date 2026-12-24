@@ -25,7 +25,7 @@ You do not need Rust or any native toolchain: the native libraries ship in the p
 
 ```yaml
 dependencies:
-  qazvoice: ^0.0.6
+  qazvoice: ^0.0.7
 ```
 
 To use the microphone (`QazStt.listen`), add this to `android/app/src/main/AndroidManifest.xml`:
