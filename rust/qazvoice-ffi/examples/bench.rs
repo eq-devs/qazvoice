@@ -24,7 +24,8 @@
 //! `QAZVOICE_MAP_WEIGHTS=0` copies the weights into memory (as 0.0.6 did),
 //! `QAZVOICE_PREPACK=1` or `0` keeps or drops ONNX Runtime's second copy of
 //! quantized weights in every model, `QAZVOICE_SPIN=0` makes idle threads
-//! sleep instead of spin.
+//! sleep instead of spin, `QAZVOICE_VOCODER_RUN=n` makes the voice's runs at
+//! most `n` frames of 11.6 ms long instead of 384 (0 = whole sentences).
 //!
 //! `cargo run --release --example bench -- tts models/tts-kk/voice.onnx threads=2`
 

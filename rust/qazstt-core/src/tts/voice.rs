@@ -21,11 +21,22 @@ enum Model {
 
 /// Audio samples per `z` frame (the vocoder's total upsampling).
 const HOP: usize = 256;
-/// Frames of `z` the vocoder gets on each side of a chunk, so that the chunk
-/// has the samples it would have inside the whole utterance (its receptive
-/// field is under 12 frames a side; with 16 the difference is float rounding,
-/// under 1e-5 of full scale).
-const CONTEXT: usize = 16;
+/// Frames of `z` the vocoder gets on each side of a run that does not reach
+/// the end of the utterance, so that the run has the samples it would have
+/// inside the whole utterance. A sample is made from 12.7 frames to each side
+/// (3 in the first convolution, 7.5 in the 11-tap residual block of the first
+/// stage, the rest in the upsamplers and the three later stages), so 13 are
+/// enough: the samples are the very same in runs of 100 frames and more, and
+/// differ by float rounding in shorter ones.
+const CONTEXT: usize = 13;
+/// Longest run of the vocoder in frames, context included: 4.5 s of audio.
+/// The vocoder's working memory grows with the run, a quarter of a megabyte
+/// per frame, and its time per frame does not change, so a longer chunk is
+/// made in several runs. Each cut costs the context on its two sides: a
+/// sentence of 13 s peaks at 130–170 MB instead of 310 for 7% more work, and
+/// one under 4.5 s is made as before. `QAZVOICE_VOCODER_RUN=n` sets another
+/// limit, to compare (0 = none).
+const MAX_RUN: usize = 384;
 /// Raw peak of an utterance, assumed for a speaker not heard yet (the voice's
 /// speakers peak at 0.2–0.4). See [`Voice::stream_next`].
 const TYPICAL_PEAK: f32 = 0.3;
@@ -37,6 +48,8 @@ pub struct Voice {
     weights: crate::runtime::Weights,
     /// Vocoder cost in seconds per `z` frame, smoothed over recent runs.
     frame_cost: Option<f32>,
+    /// Longest vocoder run in frames ([`MAX_RUN`]).
+    max_run: usize,
     /// Usual raw peak of an utterance, per speaker id (smoothed).
     peaks: std::collections::HashMap<i64, f32>,
     /// Run options of every run of this voice; [`Stopper`] terminates them.
@@ -147,6 +160,22 @@ impl PieceStream {
     }
 }
 
+/// In how many runs the vocoder makes a chunk of `n` frames that has
+/// `context` frames of the utterance around it (0, 1 or 2 × [`CONTEXT`]).
+fn runs(n: usize, context: usize, max_run: usize) -> usize {
+    if n + context <= max_run {
+        1
+    } else {
+        n.div_ceil(max_run.saturating_sub(2 * CONTEXT).max(1))
+    }
+}
+
+/// Frames the vocoder works through for such a chunk: its own, its context,
+/// and the context on both sides of every cut inside it.
+fn work(n: usize, context: usize, max_run: usize) -> usize {
+    n + context + 2 * CONTEXT * (runs(n, context, max_run) - 1)
+}
+
 /// How to cut `total` frames into chunks so that playback can start after the
 /// first chunk and never runs dry.
 ///
@@ -156,7 +185,7 @@ impl PieceStream {
 /// instead of the wait at the start. Each cut costs the vocoder 2 × [`CONTEXT`]
 /// extra frames, so there are at most three chunks. A device that is too slow
 /// gets one chunk (the whole utterance), which is what happens without streaming.
-fn plan_chunks(total: usize, ratio: f32, next: usize) -> Vec<usize> {
+fn plan_chunks(total: usize, ratio: f32, next: usize, max_run: usize) -> Vec<usize> {
     const MIN_FIRST: usize = 24; // 0.28 s: enough to fill the audio output's start buffer
     const MIN_CHUNK: usize = 16;
     const MAX_CHUNKS: usize = 3;
@@ -165,35 +194,41 @@ fn plan_chunks(total: usize, ratio: f32, next: usize) -> Vec<usize> {
         return vec![total];
     }
     let (t, c) = (total as f32, CONTEXT as f32);
+    let cost = |n: usize, context: usize| ratio * work(n, context, max_run) as f32;
     // All work (this utterance with its cuts, then the next one) must fit in
-    // the time until this utterance has been heard.
+    // the time until this utterance has been heard: the least first chunk
+    // that allows it with two cuts. The plan is checked against it below.
     let for_next = t + 3.0 * c + next as f32 - (t + GAP) / ratio;
     let mut first = MIN_FIRST.max(for_next.max(0.0).ceil() as usize);
     'first: while first + MIN_CHUNK <= total {
         let mut plan = vec![first];
         // Times in frames of audio. Playback starts when the first chunk is ready.
-        let start = ratio * (first as f32 + c);
+        let start = cost(first, CONTEXT);
         let (mut now, mut done) = (start, first);
         while done < total {
             let rest = total - done;
             let budget = start + done as f32 - now; // until playback reaches `done`
-            if ratio * (rest as f32 + c) <= budget {
+            if cost(rest, CONTEXT) <= budget {
                 plan.push(rest);
+                now += cost(rest, CONTEXT);
                 break;
             }
-            let can = (budget / ratio - 2.0 * c).floor();
-            if plan.len() + 1 >= MAX_CHUNKS || can < MIN_CHUNK as f32 {
-                first += 8;
-                continue 'first;
+            // The longest chunk that is ready in time.
+            let mut take = ((budget / ratio).max(0.0) as usize).saturating_sub(2 * CONTEXT).min(rest.saturating_sub(MIN_CHUNK));
+            while take >= MIN_CHUNK && cost(take, 2 * CONTEXT) > budget {
+                take -= 1;
             }
-            let take = (can as usize).min(rest - MIN_CHUNK);
-            if take < MIN_CHUNK {
+            if plan.len() + 1 >= MAX_CHUNKS || take < MIN_CHUNK {
                 first += 8;
                 continue 'first;
             }
             plan.push(take);
-            now += ratio * (take as f32 + 2.0 * c);
+            now += cost(take, 2 * CONTEXT);
             done += take;
+        }
+        if now + cost(next, 0) > start + t + GAP {
+            first += 8;
+            continue;
         }
         return plan;
     }
@@ -228,7 +263,12 @@ impl Voice {
                 (Model::Whole(session), multi, weights)
             }
         };
-        Ok(Self { model, config, multi_speaker, weights, frame_cost: None, peaks: Default::default(), stop: Stopper::new()? })
+        let max_run = match std::env::var("QAZVOICE_VOCODER_RUN").ok().and_then(|v| v.parse().ok()) {
+            Some(0) => usize::MAX,
+            Some(n) => usize::max(n, 4 * CONTEXT),
+            None => MAX_RUN,
+        };
+        Ok(Self { model, config, multi_speaker, weights, frame_cost: None, max_run, peaks: Default::default(), stop: Stopper::new()? })
     }
 
     /// Stops this voice's runs from another thread (see [`Stopper`]).
@@ -267,7 +307,7 @@ impl Voice {
             Model::Whole(_) => self.run_whole(phonemes, opts)?,
             Model::Split { .. } => {
                 let (z, channels, frames, g) = self.encode(phonemes, opts)?;
-                self.decode(&z, channels, 0, frames, 0, frames, &g)?
+                self.decode(&z, channels, 0, frames, &g)?
             }
         };
         // Piper normalizes each utterance to its peak; keep that, with headroom.
@@ -297,7 +337,7 @@ impl Voice {
         // Nothing measured yet (no synthesis since the voice was loaded): the
         // whole utterance at once, which also measures.
         let plan = match self.frame_cost {
-            Some(cost) => plan_chunks(frames, cost / frame_sec * 1.4, (frames as f32 * next_ratio.clamp(0.0, 4.0)) as usize),
+            Some(cost) => plan_chunks(frames, cost / frame_sec * 1.4, (frames as f32 * next_ratio.clamp(0.0, 4.0)) as usize, self.max_run),
             None => vec![frames],
         };
         let speaker = self.inputs("", opts).2;
@@ -316,8 +356,7 @@ impl Voice {
         }
         let Some(&len) = s.plan.get(s.next_chunk) else { return Ok(None) };
         let (from, to) = (s.done_frames, (s.done_frames + len).min(s.frames));
-        let (lo, hi) = (from.saturating_sub(CONTEXT), (to + CONTEXT).min(s.frames));
-        let mut audio = self.decode(&s.z, s.channels, lo, hi, from, to, &s.g)?;
+        let mut audio = self.decode(&s.z, s.channels, from, to, &s.g)?;
         s.next_chunk += 1;
         s.done_frames = to;
         let old = 0.95 / s.peak;
@@ -398,15 +437,30 @@ impl Voice {
         Ok((z.to_vec(), shape[1] as usize, shape[2] as usize, g.to_vec()))
     }
 
-    /// Vocoder half on frames `lo..hi` of `z`; returns the audio of frames
-    /// `from..to` (`lo <= from <= to <= hi`; the rest is context).
-    #[allow(clippy::too_many_arguments)]
-    fn decode(&mut self, z: &[f32], channels: usize, lo: usize, hi: usize, from: usize, to: usize, g: &[f32]) -> Result<Vec<f32>, BackendError> {
-        let inf = |e: ort::Error| BackendError::Inference(e.to_string());
+    /// Vocoder half: the audio of frames `from..to` of `z`, made in runs of at
+    /// most `max_run` frames ([`MAX_RUN`]), each with its context.
+    fn decode(&mut self, z: &[f32], channels: usize, from: usize, to: usize, g: &[f32]) -> Result<Vec<f32>, BackendError> {
         let frames = z.len().checked_div(channels).unwrap_or(0);
-        if hi <= lo || hi > frames {
+        let to = to.min(frames);
+        if to <= from {
             return Ok(Vec::new());
         }
+        let context = if from > 0 { CONTEXT } else { 0 } + if to < frames { CONTEXT } else { 0 };
+        let per = (to - from).div_ceil(runs(to - from, context, self.max_run));
+        let mut audio = Vec::with_capacity((to - from) * HOP);
+        for at in (from..to).step_by(per) {
+            let end = (at + per).min(to);
+            let (lo, hi) = (at.saturating_sub(CONTEXT), (end + CONTEXT).min(frames));
+            self.run_vocoder(z, channels, frames, lo, hi, at, end, g, &mut audio)?;
+        }
+        Ok(audio)
+    }
+
+    /// One vocoder run on frames `lo..hi` of `z`; adds the audio of frames
+    /// `from..to` (`lo <= from <= to <= hi`; the rest is context) to `audio`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_vocoder(&mut self, z: &[f32], channels: usize, frames: usize, lo: usize, hi: usize, from: usize, to: usize, g: &[f32], audio: &mut Vec<f32>) -> Result<(), BackendError> {
+        let inf = |e: ort::Error| BackendError::Inference(e.to_string());
         let n = hi - lo;
         let mut part = Vec::with_capacity(channels * n);
         for c in 0..channels {
@@ -417,17 +471,17 @@ impl Voice {
         let zt = Tensor::from_array(([1usize, channels, n], part)).map_err(inf)?;
         let gt = Tensor::from_array(([1usize, g.len(), 1usize], g.to_vec())).map_err(inf)?;
         let t0 = std::time::Instant::now();
-        let audio = {
+        {
             let outputs = run(decoder, ort::inputs!["z" => zt, "g" => gt], &stop).map_err(inf)?;
-            let (_, audio) = outputs[0].try_extract_tensor::<f32>().map_err(inf)?;
-            let (a, b) = ((from - lo) * HOP, ((to - lo) * HOP).min(audio.len()));
-            audio.get(a..b).unwrap_or(&[]).to_vec()
-        };
+            let (_, samples) = outputs[0].try_extract_tensor::<f32>().map_err(inf)?;
+            let (a, b) = ((from - lo) * HOP, ((to - lo) * HOP).min(samples.len()));
+            audio.extend_from_slice(samples.get(a..b).unwrap_or(&[]));
+        }
         // The first run of a voice also sets up ONNX Runtime's buffers, so it
         // reads a little slow: an estimate on the safe side.
         let cost = t0.elapsed().as_secs_f32() / n as f32;
         self.frame_cost = Some(self.frame_cost.map_or(cost, |old| 0.5 * old + 0.5 * cost));
-        Ok(audio)
+        Ok(())
     }
 }
 
@@ -499,13 +553,14 @@ mod tests {
         assert!(!s.is_stopped());
     }
 
-    /// Plays `plan` at `ratio` and returns (playback start, largest wait for audio), in frames.
-    fn play(plan: &[usize], ratio: f32) -> (f32, f32) {
+    /// Plays `plan` at `ratio` and returns (playback start, largest wait for
+    /// audio, when the last chunk is ready), in frames.
+    fn play(plan: &[usize], ratio: f32, max_run: usize) -> (f32, f32, f32) {
         let total: usize = plan.iter().sum();
         let (mut now, mut done, mut start, mut starved) = (0.0f32, 0usize, 0.0f32, 0.0f32);
         for (i, &n) in plan.iter().enumerate() {
             let ctx = if i > 0 { CONTEXT } else { 0 } + if done + n < total { CONTEXT } else { 0 };
-            now += ratio * (n + ctx) as f32;
+            now += ratio * work(n, ctx, max_run) as f32;
             if i == 0 {
                 start = now;
             } else {
@@ -513,26 +568,52 @@ mod tests {
             }
             done += n;
         }
-        (start, starved)
+        (start, starved, now)
     }
 
     #[test]
     fn chunk_plans_cover_the_utterance_and_never_starve_playback() {
-        for total in [10, 40, 80, 150, 260, 400, 900] {
-            for ratio in [0.05, 0.2, 0.3, 0.5, 0.7, 0.9, 0.94] {
-                for next in [0, total / 2, total, total * 2] {
-                    let plan = plan_chunks(total, ratio, next);
-                    assert_eq!(plan.iter().sum::<usize>(), total, "{total} {ratio} {next}: {plan:?}");
-                    assert!(plan.len() <= 3 && plan.iter().all(|&n| n > 0), "{plan:?}");
-                    let (start, starved) = play(&plan, ratio);
-                    assert!(starved <= 0.01, "{total} {ratio} {next}: {plan:?} waits {starved} frames");
-                    // Never later than synthesizing the whole utterance first.
-                    assert!(start <= ratio * total as f32 + 0.01, "{plan:?}");
-                    if plan.len() > 1 {
-                        // The next utterance is ready when this one has been heard (12 frames of grace).
-                        let work = ratio * (total + next + 2 * CONTEXT * (plan.len() - 1)) as f32;
-                        assert!(work <= start + total as f32 + 12.5, "{total} {ratio} {next}: {plan:?}");
+        for max_run in [MAX_RUN, 128, usize::MAX] {
+            for total in [10, 40, 80, 150, 260, 400, 900, 1400] {
+                for ratio in [0.05, 0.2, 0.3, 0.5, 0.7, 0.9, 0.94] {
+                    for next in [0, total / 2, total, total * 2] {
+                        let plan = plan_chunks(total, ratio, next, max_run);
+                        let case = format!("{max_run} {total} {ratio} {next}: {plan:?}");
+                        assert_eq!(plan.iter().sum::<usize>(), total, "{case}");
+                        assert!(plan.len() <= 3 && plan.iter().all(|&n| n > 0), "{case}");
+                        let (start, starved, ready) = play(&plan, ratio, max_run);
+                        assert!(starved <= 0.01, "{case} waits {starved} frames");
+                        // Never later than synthesizing the whole utterance first.
+                        assert!(start <= ratio * work(total, 0, max_run) as f32 + 0.01, "{case}");
+                        if plan.len() > 1 {
+                            // The next utterance is ready when this one has been heard (12 frames of grace).
+                            let next_ready = ready + ratio * work(next, 0, max_run) as f32;
+                            assert!(next_ready <= start + total as f32 + 12.5, "{case}");
+                        }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_chunk_is_made_in_runs_of_bounded_length() {
+        // Up to the limit, one run; context counts.
+        assert_eq!(runs(MAX_RUN, 0, MAX_RUN), 1);
+        assert_eq!(runs(MAX_RUN + 1, 0, MAX_RUN), 2);
+        assert_eq!(runs(MAX_RUN - CONTEXT, CONTEXT, MAX_RUN), 1);
+        assert_eq!(runs(MAX_RUN - CONTEXT + 1, CONTEXT, MAX_RUN), 2);
+        assert_eq!(runs(100_000, 0, usize::MAX), 1);
+        // 13 s of audio: four runs, 7% more work.
+        assert_eq!((runs(1120, 0, MAX_RUN), work(1120, 0, MAX_RUN)), (4, 1120 + 6 * CONTEXT));
+        for max_run in [4 * CONTEXT, 100, MAX_RUN] {
+            for n in 1..3000 {
+                for context in [0, CONTEXT, 2 * CONTEXT] {
+                    // As `Voice::decode` cuts it.
+                    let k = runs(n, context, max_run);
+                    let longest = if k == 1 { n + context } else { n.div_ceil(k) + 2 * CONTEXT };
+                    assert!(longest <= max_run, "{n} frames, {context} of context, limit {max_run}: a run of {longest}");
+                    assert!(k == 1 || n.div_ceil(k - 1) + 2 * CONTEXT > max_run || k == 2, "{n} {context} {max_run}: {k} runs");
                 }
             }
         }
@@ -570,18 +651,44 @@ mod tests {
         }
     }
 
+    /// With the real voice, its random variation turned off: an utterance
+    /// made in several runs has the samples of the same utterance made in one
+    /// run (the very same on x86-64; the allowance is for float rounding,
+    /// far below what too little context gives).
+    #[test]
+    fn runs_give_the_audio_of_the_whole_utterance() {
+        let Some(dir) = std::env::var_os("QAZVOICE_MODELS") else { return eprintln!("QAZVOICE_MODELS not set; skipped") };
+        let mut v = Voice::load(&Path::new(&dir).join("tts-kk"), 2).unwrap();
+        (v.config.noise_scale, v.config.noise_w) = (0.0, 0.0);
+        let ph = crate::tts::text::phonemize("бүгін алматыда ауа райы өте жақсы болады, күн ашық, жел әлсіз, сондықтан саябақта серуендеуге болады.");
+        let opts = SynthOptions { speaker: Some(1), speed: 1.0 };
+        let mut say = |max_run: usize| {
+            v.max_run = max_run;
+            v.synthesize_phonemes(&ph, &opts).unwrap()
+        };
+        let whole = say(usize::MAX);
+        assert!(whole.len() > MAX_RUN * HOP, "{} samples: one run", whole.len());
+        for max_run in [MAX_RUN, 200, 100] {
+            let cut = say(max_run);
+            assert_eq!(cut.len(), whole.len());
+            let worst = cut.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 5e-6, "runs of {max_run} frames differ from the whole utterance by {worst}");
+        }
+    }
+
     #[test]
     fn fast_devices_start_early_and_slow_ones_do_not_stream() {
-        assert_eq!(plan_chunks(260, 1.2, 0), vec![260]);
-        assert_eq!(plan_chunks(260, f32::NAN, 0), vec![260]);
-        assert_eq!(plan_chunks(30, 0.2, 0), vec![30]);
-        let fast = plan_chunks(260, 0.3, 260);
+        let plan = |total, ratio, next| plan_chunks(total, ratio, next, MAX_RUN);
+        assert_eq!(plan(260, 1.2, 0), vec![260]);
+        assert_eq!(plan(260, f32::NAN, 0), vec![260]);
+        assert_eq!(plan(30, 0.2, 0), vec![30]);
+        let fast = plan(260, 0.3, 260);
         assert!(fast[0] <= 40, "{fast:?}");
         // 1.4× real time, more text follows: most of the wait stays at the start.
-        let slow = plan_chunks(260, 0.7, 260);
+        let slow = plan(260, 0.7, 260);
         assert!(slow.len() == 1 || slow[0] > 100, "{slow:?}");
         // The same device speaking a single sentence can start much sooner.
-        let single = plan_chunks(260, 0.7, 0);
+        let single = plan(260, 0.7, 0);
         assert!(single.len() > 1 && single[0] < 150, "{single:?}");
     }
 }

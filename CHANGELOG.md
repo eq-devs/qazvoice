@@ -11,6 +11,12 @@ Measured on a 4-core x86-64 Linux machine with ONNX Runtime 1.22, against
   536 MB. The output is the same bit for bit. The recognizer and the
   punctuation model also no longer keep ONNX Runtime's second copy of their
   quantized weights, which costs 9–15% of the recognition speed gained below.
+- Memory while speaking no longer grows with the sentence. The voice's
+  working memory was a quarter of a megabyte for every 12 ms of a sentence:
+  308 MB at the peak of a sentence of 13 s. A sentence longer than 4.5 s of
+  audio is now made in several runs, with the same samples: 131–166 MB for
+  that sentence, for 2–7% more work on such sentences (each cut repeats 0.3 s
+  of audio). Shorter sentences are made as before.
 - Recognition speed. Audio that is not at 16 kHz is resampled about 75 times
   faster (0.14 ms per second of audio instead of 10 ms), and the features of
   both recognizers are computed 5.7 times faster. A 22 kHz file is recognized

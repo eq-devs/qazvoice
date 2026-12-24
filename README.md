@@ -301,6 +301,9 @@ Memory:
 - A model loads on first use and is released after `idleTimeout` (3 minutes
   by default), or when the system reports memory pressure and nothing is
   speaking or listening.
+- The voice makes a sentence in runs of at most 4.5 s of audio, so the memory
+  it works in does not grow with the sentence (it would by 20 MB for every
+  second of a run).
 
 ## Testing your app
 
