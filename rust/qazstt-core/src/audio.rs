@@ -91,6 +91,12 @@ pub fn check_format(rate: u32, channels: u16) -> Result<(), AudioError> {
     Ok(())
 }
 
+/// Where the chunk after one of `size` bytes at `body_start` begins: chunks
+/// are word-aligned.
+fn after_chunk(body_start: usize, size: usize) -> usize {
+    body_start.saturating_add(size).saturating_add(size & 1)
+}
+
 /// Parse a RIFF/WAVE byte buffer. Supports PCM 8/16/24/32-bit integer and
 /// 32-bit IEEE float, 1–8 channels, 4–384 kHz. WAVE_FORMAT_EXTENSIBLE
 /// is accepted when its sub-format is PCM or float. Rates outside
@@ -104,7 +110,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<PcmAudio, AudioError> {
     let mut fmt: Option<(u16, u16, u32, u16)> = None; // (format_tag, channels, rate, bits)
     let mut data: Option<&[u8]> = None;
 
-    while pos + 8 <= bytes.len() {
+    while pos.saturating_add(8) <= bytes.len() {
         let id = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
             as usize;
@@ -132,8 +138,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<PcmAudio, AudioError> {
             }
             _ => {}
         }
-        // Chunks are word-aligned.
-        pos = body_start + size + (size & 1);
+        pos = after_chunk(body_start, size);
     }
 
     let (tag, channels, rate, bits) = fmt.ok_or(AudioError::Truncated)?;
@@ -522,6 +527,18 @@ mod tests {
             samples: vec![1.0, 0.0, 0.5, 0.5, -1.0, 1.0],
         };
         assert_eq!(pcm.to_mono(), vec![0.5, 0.5, 0.0]);
+    }
+
+    /// A chunk can claim 4 GB. Where an address has 32 bits (older Android
+    /// phones) the place after it wrapped round to the start of the file, and
+    /// the reader went through the same chunks for ever.
+    #[test]
+    fn the_chunk_after_one_that_claims_too_much_is_past_the_end() {
+        assert_eq!(after_chunk(20, 8), 28);
+        assert_eq!(after_chunk(20, 7), 28); // chunks are word-aligned
+        for size in [usize::MAX, usize::MAX - 1, usize::MAX - 20] {
+            assert_eq!(after_chunk(20, size), usize::MAX, "a chunk of {size} bytes at 20");
+        }
     }
 
     #[test]
