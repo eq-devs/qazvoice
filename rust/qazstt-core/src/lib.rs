@@ -16,6 +16,7 @@
 //! | `punct`           | punctuation + true-casing (XLM-R, own SentencePiece)             |
 //! | `kazakh`          | clean-up, capitalization, Latin transliteration, hotwords, numbers |
 //! | `tts`             | text front end, G2P, Piper/VITS voice                            |
+//! | `tiny`            | TinyASR backend (INT4 Zipformer, no ONNX Runtime)                |
 //! | `runtime`         | ONNX Runtime sessions; model weights mapped from their files     |
 
 pub mod audio;
@@ -26,6 +27,7 @@ pub mod features_gigaam;
 pub mod kazakh;
 pub mod punct;
 pub mod runtime;
+pub mod tiny;
 pub mod tts;
 pub mod vad;
 

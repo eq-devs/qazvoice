@@ -19,8 +19,11 @@ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$CARGO_DIR=cargo"
 OUT="$ROOT/android/src/main/jniLibs"
 rm -rf "$OUT"
 cd "$ROOT/rust"
-cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 -o "$OUT" \
-  build --release -p qazvoice-ffi --no-default-features --features onnx-dynamic
+build() { cargo ndk --platform 24 "$@" -o "$OUT" build --release -p qazvoice-ffi --no-default-features --features onnx-dynamic; }
+build -t arm64-v8a -t x86_64
+# TinyASR's 32-bit ARM code is NEON assembly, which Rust leaves off for this
+# target; the NDK has turned it on for every armeabi-v7a build since r21.
+RUSTFLAGS="$RUSTFLAGS -C target-feature=+neon" build -t armeabi-v7a
 # Check 16 KB alignment of the 64-bit libraries (required by Android 15+ devices).
 READELF=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
 for abi in arm64-v8a x86_64; do

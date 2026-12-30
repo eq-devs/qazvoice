@@ -26,6 +26,7 @@ onnx-dynamic = ["ort/load-dynamic"]
 onnx-static = []
 
 [dependencies]
+tinyasr = { path = "../tinyasr" }
 # Pinned: the ort 2.0 release-candidate API moves between rcs. rc.15 downloads
 # onnxruntime 1.31 for `onnx`, and with `onnx-dynamic`/`onnx-static` accepts any
 # runtime with API ≥ 17 (tested against 1.22, the Android AAR / iOS pod we ship,

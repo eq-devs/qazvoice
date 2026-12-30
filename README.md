@@ -25,7 +25,7 @@ You do not need Rust or any native toolchain: the native libraries ship in the p
 
 ```yaml
 dependencies:
-  qazvoice: ^0.0.8
+  qazvoice: ^0.0.9
 ```
 
 To use the microphone (`QazStt.listen`), add this to `android/app/src/main/AndroidManifest.xml`:
@@ -61,6 +61,7 @@ Models are not bundled with your app. Each one is downloaded on demand from
 | `stt-kk` | `QazStt` | 153 MB | 196 MB |
 | `punct-kk` | punctuation (optional) | 75 MB | 114 MB |
 | `stt-kk-giga` | `QazStt(model: highAccuracyModelId)` (optional) | 253 MB | 322 MB |
+| `stt-kk-tiny` | `QazStt(model: compactModelId)` (optional, punctuation included) | 39 MB | 44 MB |
 
 Large files are downloaded zstd-compressed and unpacked in the background; both the
 download and the unpacked file are checked against SHA-256.
@@ -72,9 +73,19 @@ are not part of it: they are mapped from the files above, and the system keeps
 them in memory only while it has room. In 0.0.6 they were copied (360 MB while
 speaking, 550 MB while recognizing with punctuation).
 
-Accuracy on FLEURS Kazakh read speech (word error rate): `stt-kk` 9.3%,
-`stt-kk-giga` 7.8% (about 1.6× slower). Measured on a Pixel 8 Pro: `stt-kk` runs about
-29× faster than real time; the voice speaks after about
+Word error rate of the recognizers, through the plugin with punctuation (lower is better),
+and speed on a Pixel 8 Pro (4 threads, 50 recordings of 2–26 s, `stt-kk` and `stt-kk-giga` with
+`punct-kk`):
+
+| | FLEURS Kazakh (856, read) | Common Voice Kazakh (536, short) | faster than real time |
+|---|---|---|---|
+| `stt-kk` | 7.0% | 11.4% | 18× |
+| `stt-kk-giga` | 6.5% | 11.7% | 11× |
+| `stt-kk-tiny` | 7.9% | 15.6% | 11× |
+
+On some short recordings `stt-kk-tiny` hears no words at all (9 of the 536 above).
+
+On the same phone the voice speaks after about
 0.8 s and synthesizes 1.1–1.6× faster than real time (slower when the phone is hot,
 and on lower-end phones).
 
@@ -208,8 +219,8 @@ Android reports memory pressure. The next call loads it again.
 
 ```dart
 final stt = await QazStt.open(
-  model: QazStt.modelId,    // or QazStt.highAccuracyModelId (GigaAM, more accurate)
-  punctuation: true,        // needs the punct-kk model
+  model: QazStt.modelId,    // or highAccuracyModelId (GigaAM), compactModelId (TinyASR, 39 MB)
+  punctuation: true,        // needs the punct-kk model (compactModelId does not)
   numbersToDigits: true,    // "жиырма бес" → "25"
   latin: false,             // output in the 2021 Latin alphabet
   hotwords: ['Алматы', 'Qazvoice'],
@@ -349,6 +360,9 @@ requires attribution**, so show `QazVoice.attributions` somewhere in your app:
 - `stt-kk`: NVIDIA `stt_kk_ru_fastconformer_hybrid_large`, CC BY 4.0; Silero VAD, MIT.
 - `punct-kk`: `1-800-BAD-CODE/xlm-roberta_punctuation_fullstop_truecase`, Apache-2.0.
 - `stt-kk-giga`: GigaAM Multilingual by Sber AI, MIT; Silero VAD, MIT.
+- `stt-kk-tiny`: TinyASR `kk-ky` by Telegram, Apache-2.0, trained primarily on YODAS v3
+  (ESPnet, CC BY 3.0); Silero VAD, MIT. Its engine is included in `rust/tinyasr`
+  (Apache-2.0).
 
 ONNX Runtime (MIT) comes from the `com.microsoft.onnxruntime:onnxruntime-android` package.
 

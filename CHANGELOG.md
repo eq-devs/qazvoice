@@ -1,3 +1,18 @@
+## 0.0.9
+
+- New optional recognizer `stt-kk-tiny` (`QazStt.compactModelId`): a 39 MB
+  download instead of 228 MB for `stt-kk` with punctuation. It is
+  [TinyASR](https://github.com/dkaraush/tinyasr) by Telegram (Apache-2.0) and
+  writes punctuation, capitals and digits itself, so `punct-kk` is not needed.
+  Like every model it is downloaded only when the app asks for it, and
+  `stt-kk` stays the default. It is less accurate on short, informal
+  recordings. Word error rate through the plugin, with `stt-kk` in brackets:
+  15.6% (11.4%) on Common Voice Kazakh, 7.9% (7.0%) on FLEURS Kazakh.
+- `QazStt.hasBuiltInPunctuation(model)` tells whether a recognizer needs
+  `punct-kk` for punctuation.
+- The example app chooses between the three recognizers, and downloads one
+  from the same place, while the current one keeps working.
+
 ## 0.0.8
 
 - Punctuation no longer turns characters it does not know into `<unk>`. Its

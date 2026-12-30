@@ -1,0 +1,20 @@
+# Vendored from https://github.com/dkaraush/tinyasr, commit
+# c2e03f26442ab2e4b9e14c3919a85eede2f86d84 (Apache-2.0, see LICENSE). The
+# sources in src/ are unchanged; this manifest leaves out the static library
+# and the release profile (the workspace has its own).
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Lightweight speech recognition with INT4 Zipformer models, pure Rust"
+repository = "https://github.com/dkaraush/tinyasr"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["std"]
+std = []
+c-api = []

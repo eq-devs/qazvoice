@@ -68,7 +68,8 @@ void main() {
           'tts-kk': 1,
           'stt-kk': 1,
           'punct-kk': 1,
-          'stt-kk-giga': 1
+          'stt-kk-giga': 1,
+          'stt-kk-tiny': 1
         }),
         tts: NativeTtsBackend.new,
         stt: NativeSttBackend.new,
@@ -148,6 +149,18 @@ void main() {
         print('giga: $gt');
         expect(gt.toLowerCase(), contains('саябаққа'));
         await giga.close();
+      }
+
+      // The optional compact recognizer, which punctuates by itself.
+      if (Directory('$models/stt-kk-tiny').existsSync()) {
+        final tiny = await QazStt.open(model: QazStt.compactModelId);
+        final t = await tiny.transcribeFile(wav.path);
+        final tt = t.map((x) => x.text).join(' ');
+        // ignore: avoid_print
+        print('tiny: $tt');
+        expect(tt.toLowerCase(), contains('саябаққа'));
+        expect(tt, contains('.'));
+        await tiny.close();
       }
       await stt.close();
       await QazText.releasePunctuation();

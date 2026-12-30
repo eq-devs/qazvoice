@@ -108,6 +108,8 @@ pub fn clean(text: &str) -> String {
                 while out.ends_with(' ') {
                     out.pop();
                 }
+                // "10:30", "2,5": a mark inside a number is part of it.
+                let in_number = i > 0 && chars[i - 1].is_ascii_digit() && chars.get(i + 1).is_some_and(char::is_ascii_digit);
                 out.push(c);
                 // Collapse runs like "!!!" or "..." into one (keep "…" style as single char).
                 let mut j = i + 1;
@@ -115,7 +117,7 @@ pub fn clean(text: &str) -> String {
                     j += 1;
                 }
                 i = j;
-                if i < chars.len() && chars[i] != ' ' && is_word_char(chars[i]) {
+                if !in_number && i < chars.len() && chars[i] != ' ' && is_word_char(chars[i]) {
                     out.push(' ');
                 }
                 continue;
@@ -654,6 +656,7 @@ mod tests {
         assert_eq!(clean("Сәлем ,  әлем !"), "Сәлем, әлем!");
         assert_eq!(clean("[музыка] Қалайсың?"), "Қалайсың?");
         assert_eq!(clean("Иә...иә"), "Иә. иә");
+        assert_eq!(clean("Сағат 10:30-да 2,5 шақырым,сосын 3 .5"), "Сағат 10:30-да 2,5 шақырым, сосын 3. 5");
     }
 
     #[test]

@@ -39,6 +39,14 @@ void main() {
         isFalse);
   });
 
+  test('the compact recognizer needs plugin 0.0.9', () {
+    bool has(String v) => Catalog.parse(defaultCatalogJson, pluginVersion: v)
+        .models
+        .containsKey('stt-kk-tiny');
+    expect(has('0.0.8'), isFalse);
+    expect(has('0.0.9'), isTrue);
+  });
+
   test('mirror templates resolve and encode', () {
     final spec = Catalog.parse(defaultCatalogJson, pluginVersion: '0.0.5')
         .models['tts-kk']!;

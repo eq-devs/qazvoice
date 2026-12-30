@@ -44,7 +44,16 @@ pub trait Backend: Send {
     /// Transcribe one utterance of 16 kHz mono f32 audio. `None` when the
     /// model heard no words in it.
     fn transcribe(&mut self, audio: &[f32]) -> Result<Option<RawSegment>, BackendError>;
+    /// [`Backend::transcribe`] for a preview that a later call replaces: may
+    /// trade accuracy for speed.
+    fn transcribe_interim(&mut self, audio: &[f32]) -> Result<Option<RawSegment>, BackendError> {
+        self.transcribe(audio)
+    }
     fn name(&self) -> &'static str;
+    /// Whether the text already has punctuation and capitals.
+    fn punctuates(&self) -> bool {
+        false
+    }
     /// Whether the model's weights are mapped from its file instead of copied
     /// into memory (see `runtime::Weights`).
     fn weights_mapped(&self) -> bool {

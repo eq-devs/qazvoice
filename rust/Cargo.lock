@@ -376,6 +376,7 @@ name = "qazstt-core"
 version = "0.1.0"
 dependencies = [
  "ort",
+ "tinyasr",
 ]
 
 [[package]]
@@ -599,6 +600,10 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tracing"

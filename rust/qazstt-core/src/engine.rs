@@ -114,9 +114,11 @@ impl Engine {
             return Err(EngineError::Config(format!("model not found: {}", cfg.model_path.display())));
         }
         use crate::backend::fastconformer::{FastConformerTdt, GigaAmCtc};
-        // model.json naming GigaAM selects the GigaAM char-CTC backend (own
+        // A .tzf file is a TinyASR model. model.json naming GigaAM selects the GigaAM char-CTC backend (own
         // features); every other model is the FastConformer transducer.
-        let backend: Box<dyn Backend> = if GigaAmCtc::is_gigaam_model(&cfg.model_path) {
+        let backend: Box<dyn Backend> = if let Some(tzf) = crate::tiny::TinyAsr::locate(&cfg.model_path) {
+            Box::new(crate::tiny::TinyAsr::load(&tzf, cfg.threads)?)
+        } else if GigaAmCtc::is_gigaam_model(&cfg.model_path) {
             Box::new(GigaAmCtc::load(&cfg.model_path, cfg.threads)?)
         } else {
             Box::new(FastConformerTdt::load(&cfg.model_path, cfg.threads)?)
@@ -129,7 +131,8 @@ impl Engine {
             engine.segmenter = Segmenter::with_detector(cfg.segmenter, Box::new(vad));
             engine.vad_name = "silero";
         }
-        if let Some(dir) = &cfg.punct_model {
+        // A second pass would only disturb the punctuation the model wrote itself.
+        if let Some(dir) = cfg.punct_model.as_ref().filter(|_| !engine.backend.punctuates()) {
             engine.punct = Some(crate::punct::Punctuator::load(dir, cfg.threads.min(4))?);
         }
         Ok(engine)
@@ -259,7 +262,8 @@ impl Engine {
     fn run_segments(&mut self, segs: Vec<Segment>, interim: bool) -> Result<Vec<Transcript>, EngineError> {
         let mut out = Vec::new();
         for seg in segs {
-            let Some(r) = self.backend.transcribe(&seg.samples)? else { continue };
+            let heard = if interim { self.backend.transcribe_interim(&seg.samples)? } else { self.backend.transcribe(&seg.samples)? };
+            let Some(r) = heard else { continue };
             let text = self.postprocess(&r.text, interim);
             if !text.is_empty() {
                 let base_ms = seg.start_sample * 1000 / TARGET_SAMPLE_RATE as u64;
@@ -269,9 +273,10 @@ impl Engine {
         Ok(out)
     }
 
-    /// Whether punctuation restoration is active.
+    /// Whether the text comes with punctuation, from the punctuation model or
+    /// from the recognizer itself.
     pub fn has_punctuation(&self) -> bool {
-        self.punct.is_some()
+        self.punct.is_some() || self.backend.punctuates()
     }
 
     fn postprocess(&mut self, raw: &str, interim: bool) -> String {

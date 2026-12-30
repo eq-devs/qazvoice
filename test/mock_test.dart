@@ -48,7 +48,7 @@ void main() {
       expect(m.downloadSize, greaterThan(100 << 20));
       expect(() => QazVoice.model('nope'), throwsArgumentError);
       expect(QazVoice.attributions.first.text, isNotEmpty);
-      expect(QazVoice.version, '0.0.8');
+      expect(QazVoice.version, '0.0.9');
     });
 
     test('download goes through progress to installed', () async {
@@ -237,6 +237,16 @@ void main() {
         lessThan(QazVoice.model('stt-kk-giga').diskSize));
     await stt.close();
     expect(() => QazStt.open(model: 'tts-kk'), throwsA(anything));
+  });
+
+  test('compact recognizer needs no punctuation model', () async {
+    await setUpMock(installed: {'stt-kk-tiny': 1});
+    final m = QazVoice.model(QazStt.compactModelId);
+    expect(m.downloadSize, lessThan(40000000));
+    final stt =
+        await QazStt.open(model: QazStt.compactModelId, punctuation: true);
+    expect(stt.modelIds, ['stt-kk-tiny']);
+    await stt.close();
   });
 
   group('tts', () {

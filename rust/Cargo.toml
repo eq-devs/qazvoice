@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["qazstt-core", "qazvoice-ffi"]
+members = ["qazstt-core", "qazvoice-ffi", "tinyasr"]
 
 [workspace.package]
 version = "0.1.0"

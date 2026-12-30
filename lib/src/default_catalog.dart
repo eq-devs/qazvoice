@@ -5,7 +5,7 @@
 const String defaultCatalogJson = r'''
 {
   "schema": 1,
-  "updated": "2026-12-03",
+  "updated": "2026-12-30",
   "models": {
     "tts-kk": {
       "version": 2,
@@ -183,6 +183,42 @@ const String defaultCatalogJson = r'''
           "zst": {
             "size": 1814725,
             "sha256": "3556b39550a4fb7ea81f4d4daebc280aee79a3ef99b76830d6ce37df467969b2"
+          }
+        }
+      ],
+      "mirrors": [
+        "https://github.com/eq-devs/qazvoice-models/releases/download/{release}/{file}"
+      ]
+    },
+    "stt-kk-tiny": {
+      "version": 1,
+      "kind": "stt",
+      "release": "stt-kk-tiny-v1",
+      "name": {
+        "en": "Kazakh speech recognition (compact)",
+        "kk": "Қазақша сөйлеуді тану (шағын)"
+      },
+      "license": "Apache-2.0 AND MIT",
+      "attribution": "Speech recognition: TinyASR kk-ky by Telegram (Apache-2.0), trained primarily on YODAS v3 (ESPnet, CC BY 3.0). Voice activity detection: Silero VAD (MIT).",
+      "minPlugin": "0.0.9",
+      "ramMb": 250,
+      "files": [
+        {
+          "name": "kk-ky.tzf",
+          "size": 42249763,
+          "sha256": "10a4794ec58ad81a25be9e41e15c06f7a0e8fb567091730cdf69309a50a094fd",
+          "zst": {
+            "size": 37662685,
+            "sha256": "12c6b36fb9f0d04cfee7de0a237ca3605b476cc024d9abcb15bae587bba0417f"
+          }
+        },
+        {
+          "name": "silero_vad.onnx",
+          "size": 2204103,
+          "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+          "zst": {
+            "size": 1811743,
+            "sha256": "d9e01f0c110a8f283adbc187f742422795a4fe52d50173667a47fc1521eeb756"
           }
         }
       ],

@@ -55,7 +55,8 @@ enum SttEvent {
   speechEnd,
 }
 
-/// On-device Kazakh speech recognition (model `stt-kk`, optional `punct-kk`).
+/// On-device Kazakh speech recognition (model `stt-kk`, `stt-kk-tiny` or
+/// `stt-kk-giga`; optional `punct-kk`).
 ///
 /// ```dart
 /// final stt = await QazStt.open(punctuation: true);
@@ -78,7 +79,15 @@ class QazStt extends ModelEngine {
   /// Optional, more accurate recognizer (GigaAM Multilingual, MIT): about
   /// 24% fewer word errors on Kazakh read speech, ~1.6× slower, 253 MB download.
   static const highAccuracyModelId = 'stt-kk-giga';
+
+  /// Optional, much smaller recognizer (TinyASR, Apache-2.0): 39 MB download.
+  /// It writes punctuation, capitals and digits itself, so it never needs
+  /// [punctModelId]. It makes more mistakes than [modelId].
+  static const compactModelId = 'stt-kk-tiny';
   static const punctModelId = 'punct-kk';
+
+  /// Whether [model] writes punctuation and capitals itself.
+  static bool hasBuiltInPunctuation(String model) => model == compactModelId;
 
   final SttBackend _backend;
   final Map<String, Object?> _config;
@@ -88,11 +97,13 @@ class QazStt extends ModelEngine {
   final ValueNotifier<bool> _listening = ValueNotifier(false);
   static int _decodeToken = 0;
 
-  /// Opens the recognizer. Throws [QazModelNotInstalled] if `stt-kk` (or
+  /// Opens the recognizer. Throws [QazModelNotInstalled] if [model] (or
   /// `punct-kk` with [punctuation]) is not installed.
   ///
   /// * [punctuation] — restore punctuation and capitals with `punct-kk`.
-  /// * [numbersToDigits] — "жиырма бес" → "25".
+  ///   [compactModelId] always writes them itself and does not use `punct-kk`.
+  /// * [numbersToDigits] — "жиырма бес" → "25". [compactModelId] writes most
+  ///   numbers as digits either way.
   /// * [latin] — output in the 2021 Latin alphabet.
   /// * [capitalize] — capitalize sentence starts (when [punctuation] is off).
   /// * [hotwords] — names/terms to snap near-misses onto.
@@ -123,7 +134,8 @@ class QazStt extends ModelEngine {
           model, 'model', 'not a speech recognition model');
     }
     String? punctDir;
-    if (punctuation) {
+    final usesPunct = punctuation && !hasBuiltInPunctuation(model);
+    if (usesPunct) {
       final p = internals.model(punctModelId)..ensureInstalled();
       punctDir = p.directory;
     }
@@ -141,7 +153,7 @@ class QazStt extends ModelEngine {
       'max_segment_ms': maxSegment?.inMilliseconds.clamp(1000, 60000) ?? 0,
     };
     final stt =
-        QazStt._(internals.newStt(), config, punctuation, model, idleTimeout);
+        QazStt._(internals.newStt(), config, usesPunct, model, idleTimeout);
     internals.register(stt);
     if (preload) await stt.preload();
     return stt;

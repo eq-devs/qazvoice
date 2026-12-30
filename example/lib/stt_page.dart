@@ -6,26 +6,21 @@ import 'package:path_provider/path_provider.dart';
 import 'package:qazvoice/qazvoice.dart';
 
 import 'common.dart';
+import 'recognizer_picker.dart';
 
-class SttPage extends StatelessWidget {
+class SttPage extends StatefulWidget {
   const SttPage({super.key});
 
   @override
-  Widget build(BuildContext context) =>
-      const NeedsModel(modelIds: [QazStt.modelId], child: _Stt());
+  State<SttPage> createState() => _SttPageState();
 }
 
-class _Stt extends StatefulWidget {
-  const _Stt();
-
-  @override
-  State<_Stt> createState() => _SttState();
-}
-
-class _SttState extends State<_Stt> {
+class _SttPageState extends State<SttPage> {
   QazStt? _stt;
   bool _punctuation = false;
-  bool _highAccuracy = false;
+
+  /// The recognizer in use; null while none is installed.
+  String? _model;
   bool _numbers = true;
   bool _latin = false;
   bool _autoStop = true;
@@ -43,6 +38,9 @@ class _SttState extends State<_Stt> {
   @override
   void initState() {
     super.initState();
+    _model = [QazStt.modelId, for (final r in recognizers) r.id]
+        .where((id) => QazVoice.model(id).isInstalled)
+        .firstOrNull;
     _reopen();
   }
 
@@ -62,8 +60,14 @@ class _SttState extends State<_Stt> {
       .where((s) => s.isNotEmpty)
       .toList();
 
+  /// Counts [_reopen] calls: only the latest one's engine is kept.
+  int _reopens = 0;
+
   /// Options are fixed per engine; reopen when they change.
   Future<void> _reopen() async {
+    final model = _model;
+    if (model == null) return;
+    final run = ++_reopens;
     final old = _stt;
     setState(() {
       _stt = null;
@@ -73,10 +77,8 @@ class _SttState extends State<_Stt> {
     try {
       final punct =
           _punctuation && QazVoice.model(QazStt.punctModelId).isInstalled;
-      final giga = _highAccuracy &&
-          QazVoice.model(QazStt.highAccuracyModelId).isInstalled;
       final stt = await QazStt.open(
-        model: giga ? QazStt.highAccuracyModelId : QazStt.modelId,
+        model: model,
         punctuation: punct,
         numbersToDigits: _numbers,
         latin: _latin,
@@ -84,7 +86,7 @@ class _SttState extends State<_Stt> {
       );
       final t = Stopwatch()..start();
       await stt.preload();
-      if (!mounted) {
+      if (!mounted || run != _reopens) {
         await stt.close();
         return;
       }
@@ -95,7 +97,7 @@ class _SttState extends State<_Stt> {
     } catch (e) {
       if (mounted) showError(context, e);
     } finally {
-      if (mounted) setState(() => _opening = false);
+      if (mounted && run == _reopens) setState(() => _opening = false);
     }
   }
 
@@ -201,41 +203,37 @@ class _SttState extends State<_Stt> {
     final theme = Theme.of(context);
     final punctInstalled = QazVoice.model(QazStt.punctModelId).isInstalled;
     final listening = stt?.listening;
+    final model = _model;
+    final builtIn = model != null && QazStt.hasBuiltInPunctuation(model);
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        const SectionTitle('Тану моделі'),
+        RecognizerPicker(
+          selected: model,
+          onSelected: (id) {
+            setState(() => _model = id);
+            _reopen();
+          },
+        ),
+        const SizedBox(height: 16),
         Card(
           child: Column(children: [
             SwitchListTile(
               title: const Text('Тыныс белгілері'),
-              subtitle: Text(punctInstalled
+              subtitle: Text(builtIn
+                  ? 'Модельдің өзінде бар'
+                  : punctInstalled
                   ? 'punct-kk моделі'
                   : '«punct-kk» моделін жүктеңіз'),
-              value: _punctuation && punctInstalled,
-              onChanged: punctInstalled
+              value: builtIn || _punctuation && punctInstalled,
+              onChanged: punctInstalled && !builtIn
                   ? (v) {
                       setState(() => _punctuation = v);
                       _reopen();
                     }
                   : null,
             ),
-            Builder(builder: (context) {
-              final giga =
-                  QazVoice.model(QazStt.highAccuracyModelId).isInstalled;
-              return SwitchListTile(
-                title: const Text('Жоғары дәлдік (GigaAM)'),
-                subtitle: Text(giga
-                    ? 'Қатесі ~24% аз, сәл баяу'
-                    : '«stt-kk-giga» моделін жүктеңіз'),
-                value: _highAccuracy && giga,
-                onChanged: giga
-                    ? (v) {
-                        setState(() => _highAccuracy = v);
-                        _reopen();
-                      }
-                    : null,
-              );
-            }),
             SwitchListTile(
               title: const Text('Сандарды цифрмен жазу'),
               value: _numbers,
@@ -283,7 +281,10 @@ class _SttState extends State<_Stt> {
           ]),
         ),
         const SizedBox(height: 16),
-        if (stt == null || _opening)
+        if (model == null)
+          Text('Алдымен бір модельді жүктеңіз.',
+              textAlign: TextAlign.center, style: theme.textTheme.bodyLarge)
+        else if (stt == null || _opening)
           const LinearProgressIndicator()
         else
           ValueListenableBuilder<bool>(
