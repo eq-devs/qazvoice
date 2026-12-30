@@ -1,3 +1,19 @@
+## 0.0.8
+
+- Punctuation no longer turns characters it does not know into `<unk>`. Its
+  vocabulary has no Latin letters, so "менің iPhone телефоным" came out as
+  "Менің <unk><unk>…"; the same happened to `$`, `№` and emoji, with any
+  recognizer, in hotwords and in `QazText.punctuate`. They are now kept as
+  written.
+- The high-accuracy recognizer (`stt-kk-giga`) no longer writes Kazakh in Latin
+  letters, which it did on some short utterances. Word error rate, with
+  punctuation: 11.7% instead of 17.8% on Common Voice Kazakh (536 recordings),
+  6.5% instead of 6.6% on FLEURS Kazakh (856), 9.6% as before on FLEURS Russian
+  (300). It now writes foreign names in Cyrillic; add a name to `hotwords` to
+  get your spelling where the two are close enough.
+- The models are unchanged: nothing has to be downloaded again. The output of
+  `stt-kk` is the same on the 736 recordings compared.
+
 ## 0.0.7
 
 Measured against 0.0.6 with ONNX Runtime 1.22 on a 4-core x86-64 Linux machine

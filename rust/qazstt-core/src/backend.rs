@@ -155,6 +155,14 @@ impl Vocab {
         self.pieces.len()
     }
 
+    /// The single Latin letters and the apostrophe. GigaAM Multilingual writes
+    /// Uzbek with them, and on short utterances takes Kazakh for Uzbek
+    /// ("bir ko'rgan" for "бір көрген"); Kazakh and Russian never need them.
+    fn latin_ids(&self) -> Vec<usize> {
+        let latin = |p: &String| matches!(p.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z' | b'\'']);
+        self.pieces.iter().enumerate().filter(|(_, p)| latin(p)).map(|(id, _)| id).collect()
+    }
+
     pub fn piece(&self, id: usize) -> &str {
         self.pieces.get(id).map(String::as_str).unwrap_or("")
     }
@@ -183,6 +191,15 @@ pub fn ctc_greedy_decode(logprobs: &[f32], n_frames: usize, vocab: &Vocab, frame
         prev = best;
     }
     segment(&text, first?, last, frame_ms)
+}
+
+/// Makes the tokens `ids` impossible in every frame of `[T][vocab]` log-probabilities.
+fn forbid(logprobs: &mut [f32], vocab: usize, ids: &[usize]) {
+    for row in logprobs.chunks_exact_mut(vocab) {
+        for &id in ids {
+            row[id] = f32::NEG_INFINITY;
+        }
+    }
 }
 
 /// The decoded text between two encoder frames, `None` when it is empty.
@@ -418,6 +435,8 @@ pub mod fastconformer {
         vocab: Vocab,
         mel: crate::features_gigaam::GigaMel,
         weights: Weights,
+        /// Tokens the decoder may not choose, see [`Vocab::latin_ids`].
+        latin: Vec<usize>,
     }
 
     /// GigaAM encoder frame: 10 ms hop × 4 subsampling.
@@ -438,7 +457,8 @@ pub mod fastconformer {
             let files = ModelFiles::locate(model_path)?;
             let vocab = Vocab::load(&files.tokens)?;
             let (session, weights) = cpu_session(&files.encoder, threads, Tuning::Memory)?;
-            Ok(Self { session, vocab, mel: crate::features_gigaam::GigaMel::new(), weights })
+            let latin = vocab.latin_ids();
+            Ok(Self { session, vocab, mel: crate::features_gigaam::GigaMel::new(), weights, latin })
         }
     }
 
@@ -470,8 +490,10 @@ pub mod fastconformer {
                 true => out[1].try_extract_tensor::<i64>().ok().and_then(|(_, l)| l.first().copied()).map(|l| (l.max(0) as usize).min(t_out)).unwrap_or(t_out),
                 false => t_out,
             };
+            let mut logprobs = data[..n * v].to_vec();
+            forbid(&mut logprobs, v, &self.latin);
             // Character tokens: a space is a token, and can repeat.
-            Ok(ctc_greedy_decode(&data[..n * v], n, &self.vocab, GIGAAM_FRAME_MS).map(|mut s| {
+            Ok(ctc_greedy_decode(&logprobs, n, &self.vocab, GIGAAM_FRAME_MS).map(|mut s| {
                 s.text = s.text.split_whitespace().collect::<Vec<_>>().join(" ");
                 s
             }))
@@ -512,6 +534,17 @@ mod tests {
         assert_eq!(v.piece(1), "▁сә");
         let plain = Vocab::parse("a\nb\nc\n").unwrap();
         assert_eq!(plain.blank_id, 2); // last id when no <blk>
+    }
+
+    #[test]
+    fn latin_letters_are_never_chosen() {
+        let v = Vocab::parse("▁ 0\n' 1\ni 2\nб 3\nі 4\n<blk> 5\n").unwrap();
+        assert_eq!(v.latin_ids(), [1, 2]);
+        // Latin i is the likeliest in the second frame, Kazakh і the runner-up.
+        let mut lp = logprobs_from_ids(&[3, 2], v.len());
+        lp[v.len() + 4] = -1.0;
+        forbid(&mut lp, v.len(), &v.latin_ids());
+        assert_eq!(ctc_greedy_decode(&lp, 2, &v, 40).unwrap().text, "бі");
     }
 
     #[test]

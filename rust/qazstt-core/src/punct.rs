@@ -82,6 +82,14 @@ impl SentencePiece {
 
     /// Encode text to piece ids (no BOS/EOS), best-scoring segmentation.
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        self.encode_with_text(text).into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// [`SentencePiece::encode`] with the text each id stands for. For a known
+    /// piece that is the piece itself; a character the vocabulary does not have
+    /// (every Latin letter, `$`, `№`, emoji in the pruned model) becomes
+    /// `<unk>`, and only its text tells what was there.
+    fn encode_with_text(&self, text: &str) -> Vec<(u32, String)> {
         if text.trim().is_empty() {
             return Vec::new();
         }
@@ -116,7 +124,7 @@ impl SentencePiece {
         let mut i = n;
         while i > 0 {
             let (_, prev, id) = best[i];
-            ids.push(id);
+            ids.push((id, norm[byte_at(prev)..byte_at(i)].to_string()));
             i = prev;
         }
         ids.reverse();
@@ -206,6 +214,19 @@ fn read_post_labels(path: &Path) -> Result<Vec<String>, BackendError> {
     Ok(labels)
 }
 
+/// Writes the predicted punctuation mark, if any.
+fn push_label(labels: &[String], label: i64, out: &mut String) {
+    match labels.get(label as usize).map(String::as_str) {
+        None | Some("<NULL>") | Some("<ACRONYM>") => {}
+        // Around characters it does not know the model can take the text for
+        // another language, and writes that language's marks.
+        Some("。" | "।" | "።") => out.push('.'),
+        Some("，" | "、" | "،" | "፣" | "・") => out.push(','),
+        Some("？" | "؟" | "፧") => out.push('?'),
+        Some(p) => out.push_str(p),
+    }
+}
+
 /// Punctuation + true-casing model.
 pub struct Punctuator {
     session: Session,
@@ -224,22 +245,25 @@ impl Punctuator {
 
     /// Restore punctuation and capitals. Existing capitals are kept (hotword casing).
     pub fn apply(&mut self, text: &str) -> Result<String, BackendError> {
-        let ids = self.sp.encode(text);
+        let ids = self.sp.encode_with_text(text);
         if ids.is_empty() {
             return Ok(String::new());
         }
         let mut out = String::with_capacity(text.len() + 16);
-        for chunk in ids.chunks(self.max_len - 2) {
-            self.apply_chunk(chunk, &mut out)?;
+        let size = self.max_len - 2;
+        for (n, chunk) in ids.chunks(size).enumerate() {
+            let next = ids.get((n + 1) * size).map(|(_, text)| text.as_str());
+            self.apply_chunk(chunk, next, &mut out)?;
         }
         Ok(out)
     }
 
-    fn apply_chunk(&mut self, chunk: &[u32], out: &mut String) -> Result<(), BackendError> {
+    /// `next`: the text of the piece after `chunk`, if there is one.
+    fn apply_chunk(&mut self, chunk: &[(u32, String)], next: Option<&str>, out: &mut String) -> Result<(), BackendError> {
         let inf = |e: ort::Error| BackendError::Inference(e.to_string());
         let mut ids = Vec::with_capacity(chunk.len() + 2);
         ids.push(self.sp.bos_id as i64);
-        ids.extend(chunk.iter().map(|&i| i as i64));
+        ids.extend(chunk.iter().map(|(id, _)| i64::from(*id)));
         ids.push(self.sp.eos_id as i64);
         let t = ids.len();
         let input = Tensor::from_array(([1usize, t], ids.clone())).map_err(inf)?;
@@ -249,7 +273,18 @@ impl Punctuator {
         let (cap_shape, cap) = outputs["cap_preds"].try_extract_tensor::<bool>().map_err(inf)?;
         let cap_w = cap_shape[2] as usize;
         for i in 1..t - 1 {
-            let piece = self.sp.piece(ids[i] as u32);
+            let (id, piece) = &chunk[i - 1];
+            // The model does not see which character an unknown one is: it is
+            // written as it was, and takes punctuation only at the end of a word.
+            if *id == self.sp.unk_id {
+                out.push_str(piece);
+                let after = chunk.get(i).map(|(_, text)| text.as_str()).or(next);
+                if after.is_some_and(|text| !text.starts_with(SPACE)) {
+                    continue;
+                }
+                push_label(&self.post_labels, post[i], out);
+                continue;
+            }
             let mut chars = piece.chars().peekable();
             if chars.peek() == Some(&SPACE) {
                 chars.next();
@@ -266,13 +301,10 @@ impl Punctuator {
                 }
             }
             // A bare "▁" piece carries no text; punctuation predicted on it would dangle.
-            if piece == SPACE.to_string() {
+            if piece.chars().eq([SPACE]) {
                 continue;
             }
-            match self.post_labels.get(post[i] as usize).map(String::as_str) {
-                None | Some("<NULL>") | Some("<ACRONYM>") => {}
-                Some(p) => out.push_str(p),
-            }
+            push_label(&self.post_labels, post[i], out);
         }
         Ok(())
     }
@@ -309,5 +341,28 @@ mod tests {
         let mut p = Punctuator::load(&dir(), 2).unwrap();
         let out = p.apply("ешкілер алғаш рет қол үйретілген уақыт иранның загрос тауларында шамамен 10 000 жыл бұрын деп саналады").unwrap();
         assert_eq!(out, "Ешкілер алғаш рет қол үйретілген уақыт Иранның Загрос тауларында шамамен 10 000 жыл бұрын деп саналады.");
+    }
+
+    /// Characters outside the pruned vocabulary used to come out as `<unk>`.
+    #[test]
+    fn unknown_characters_are_kept() {
+        if !dir().join("model.onnx").exists() {
+            eprintln!("skip: punct model missing");
+            return;
+        }
+        let mut p = Punctuator::load(&dir(), 2).unwrap();
+        for text in ["менің iPhone телефоным бар", "мен YouTube пен Kaspi қолданамын", "бағасы 20 $ және №5", "сәлем 😀 достым", "iPhone", "ол Kaspi"] {
+            let out = p.apply(text).unwrap();
+            assert!(!out.contains("<unk>"), "{text} -> {out}");
+            let words = |t: &str| t.to_lowercase().split_whitespace().map(|w| w.trim_matches(&['.', ',', '?'][..]).to_string()).collect::<Vec<_>>();
+            assert_eq!(words(&out), words(text), "{out}");
+            for w in ["iPhone", "YouTube", "Kaspi"] {
+                assert_eq!(out.contains(w), text.contains(w), "{out}");
+            }
+        }
+        // Longer than one run of the model, so a word is cut between two runs.
+        let long = "мен YouTube көремін ".repeat(60);
+        let out = p.apply(&long).unwrap();
+        assert_eq!(out.matches("YouTube").count(), 60, "{out}");
     }
 }
